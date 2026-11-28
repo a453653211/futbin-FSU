@@ -16,6 +16,15 @@ function prepareFsu(input = read(release.fsu.source)) {
     replaceOnce('// @name                      【FSU】EAFC FUT WEB 增强器 plus',
         '// @name                      【FSU】EAFC FUT WEB 增强器 plus · 智能SBC');
     replaceOnce(`// @version                   ${release.fsu.upstreamVersion}`, `// @version                   ${release.fsu.version}`);
+    // EA supplies the available currencies when rendering an Evolution tile.
+    replaceOnce('UTAcademyHubView.prototype.generateSlot = function(e) {\n            const tileView = UTAcademyHubView_generateSlot.call(this, e);',
+        'UTAcademyHubView.prototype.generateSlot = function(e, ...args) {\n            const tileView = UTAcademyHubView_generateSlot.call(this, e, ...args);');
+    replaceOnce('UTAcademyHubViewController.prototype.onRequestHubDataComplete = function(e, t) {\n            t.data.slots =',
+        `UTAcademyHubViewController.prototype.onRequestHubDataComplete = function(e, t) {
+            if (!t?.success || !Array.isArray(t.data?.slots)) {
+                return UTAcademyHubViewController_onRequestHubDataComplete.call(this, e, t);
+            }
+            t.data.slots =`);
     source = source.replace(/^\/\/ @(?:downloadURL|updateURL).*\n/gm, '');
     const dialogCalls = source.match(/new EADialogViewController\(/g) || [];
     if (dialogCalls.length !== 12) throw new Error(`Unexpected FSU dialog count: ${dialogCalls.length}`);

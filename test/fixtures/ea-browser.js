@@ -46,6 +46,19 @@ function installEaMocks(prototypes) {
     window.UTStandardButtonControl = Control;
     window.EAView = Control;
     window.UTAcademyUtils = {};
+    window.AcademySlotState = { NOT_STARTED: 0 };
+    UTAcademyHubView.prototype.generateSlot = function (slot, currencies) {
+        const tile = new Control();
+        const labels = [];
+        if (slot.coins > 0 && currencies.coinsEnabled) labels.push(slot.coins + ' coins');
+        if (slot.points > 0 && currencies.pointsEnabled) labels.push(slot.points + ' points');
+        tile.setText([slot.name, ...labels].join(' '));
+        return tile;
+    };
+    UTAcademyHubViewController.prototype.onRequestHubDataComplete = function (observable, response) {
+        observable.unobserve(this);
+        return response;
+    };
     window.UTSearchCriteriaDTO = class {};
     const observe = data => ({ observe(owner, cb) { cb(this, { success: true, ...data }); }, unobserve() {} });
     const persona = { id: 12, sku: 'pc27', isPC: true, isXbox: false, isPlaystation: false };

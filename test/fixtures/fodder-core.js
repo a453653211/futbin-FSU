@@ -1,5 +1,6 @@
 // Offline stand-in for the remotely loaded core. No real API calls or transactions.
 (() => {
+    window.__mockCoreLoads = (window.__mockCoreLoads || 0) + 1;
     function prefs() { return { minPct: 60, maxPct: 90, tries: 2 }; }
     function risk() { window.__riskCalls = (window.__riskCalls || 0) + 1; return Promise.resolve(window.__consent !== false); /* buy.riskTitle buy.riskGo */ }
     function nativeRun(targets, options = {}) {
@@ -33,11 +34,12 @@
         (window.__mockGalleryLoads ||= []).push(route);
         if (state.sets.has(key)) return state.sets.get(key);
         const ids = cat === 'other' ? [9107] : set.slug === 'team-a' ? [9101, 9103, 9104, 9105] : [9102, 9103, 9106];
-        let prices = {};
-        try { prices = await galleryPrices(ids); }
-        catch (error) { console.debug('gallery: no prices', error); }
+        const pricePromise = galleryPrices(ids).catch(error => (console.debug('gallery: no prices', error), {}));
+        const gradePromise = Promise.resolve();
         try { if (window.__mockGalleryError) throw Error('read failed'); }
         catch (error) { console.debug('gallery: club not read, First Owner counts as unknown', error); throw error; }
+        const prices = await pricePromise || {};
+        await gradePromise;
         const value = { cards: ids.map(id => ({ id, name: id === 9101 || id === 9102 ? 'Same Player' : 'Gallery ' + id,
             rating: 87, price: prices[id], collected: id === 9101 || id === 9103 })) };
         state.sets.set(key, value); return value;

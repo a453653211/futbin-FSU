@@ -15,6 +15,11 @@ test('Fodder public bridge only allows explicit FC27 catalogue/player GET source
     const replies = [], ctx = setup();
     const w = { location: { origin: 'https://www.ea.com' }, addEventListener() {}, postMessage: value => replies.push(value) };
     const allow = ctx.installFodderPublicBridge(w, 'test-channel').allowed;
+    const gold = 'https://www.futbin.org/futbin/api/27/getFilteredPlayers?platform=PC&rating=84-84&sort=pc_price&order=asc&page=1&version=gold';
+    assert.equal(allow(gold), true);
+    assert.equal(allow(gold.replace('rating=84-84&sort=pc_price&order=asc', 'rating=83-99&sort=rating&order=desc')), true);
+    for (const url of [gold.replace('84-84', '82-82'), gold.replace('pc_price', 'ps_price'), gold.replace('gold', 'totw'),
+        gold.replace('page=1', 'page=2'), gold + '&rating=85-85']) assert.equal(allow(url), false, url);
     for (const url of ['https://www.futbin.com/27/squads', 'https://www.futbin.com/27/totw/RTTK?holo=true',
         'https://www.futbin.org/futbin/api/27/fetchPlayerInformationMinimal?ID=100&platform=PC']) assert.equal(allow(url), true, url);
     for (const url of ['https://www.ea.com/ut/game/fc27/transfermarket', 'https://www.futbin.com/26/squads',
@@ -52,8 +57,33 @@ test('Gallery adapter binds only one verified native loader and quote path, with
     assert.doesNotThrow(() => new vm.Script(patched));
     assert.throws(() => c.patchFodderGalleryBridge(core + core, acorn), /唯一匹配/);
     assert.throws(() => c.patchFodderGalleryBridge(core.replace('/api/gallery/', '/changed/'), acorn), /唯一匹配/);
-    assert.throws(() => c.patchFodderGalleryBridge(core.replace('prices = await galleryPrices(ids)', 'console.log(ids)'), acorn), /报价接口/);
+    assert.throws(() => c.patchFodderGalleryBridge(core.replace('galleryPrices(ids).catch', 'Promise.resolve({}).catch'), acorn), /报价接口/);
     assert.throws(() => c.patchFodderGalleryBridge(patched, acorn), /唯一匹配/);
+});
+test('Gallery quote adapter retains sequential await and concurrent catch support after minification', async () => {
+    const c = setup(), core = read('test/fixtures/fodder-core.js');
+    const current = 'const pricePromise = galleryPrices(ids).catch(error => (console.debug(\'gallery: no prices\', error), {}));';
+    assert.ok(core.includes(current));
+    const legacy = core.replace(current, `let result = {};
+        try { result = await galleryPrices(ids); }
+        catch (error) { console.debug('gallery: no prices', error); }
+        const pricePromise = Promise.resolve(result);`);
+    for (const input of [core, legacy]) {
+        const compact = (await require('terser').minify(input, { compress: false })).code;
+        for (const source of [input, compact]) {
+            const ctx = setup();
+            ctx.document = { createElement: () => ({ append() {} }), body: { append() {} } };
+            vm.runInContext(ctx.patchFodderGalleryBridge(source, acorn).source, ctx);
+            const bridge = ctx.window.__fodderGalleryBridge;
+            const a = await bridge.load('clubs', 'team-a');
+            assert.equal(a.cards[0].id, 9101); assert.equal(a.cards[0].collected, true);
+            assert.equal((await bridge.prices([9101], 'PS'))[9101], 1000);
+            assert.equal(ctx.window.__mockGalleryQuotes.at(-1).platform, 'console');
+        }
+    }
+    const ambiguous = core.replace('const gradePromise = Promise.resolve();',
+        "const duplicate = galleryPrices(ids).catch(error => (console.debug('gallery: no prices', error), {}));");
+    assert.throws(() => c.patchFodderGalleryBridge(ambiguous, acorn), /报价接口/);
 });
 test('Gallery bridge validates category/set identity and refreshes only explicit version/platform quotes', async () => {
     const c = setup();

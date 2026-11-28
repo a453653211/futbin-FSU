@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Fodder — SBC tools for FC 26
 // @namespace    https://fodder.gg
-// @version      0.5.9
-// @description  收藏馆跨队自由选购（含已收藏卡）、最新卡数量购买（1–20张）；复用原购买引擎及5分钟重试。非官方本地增强版。
+// @version      0.5.18
+// @description  收藏馆自由选购、最新卡与现季献祭卡；复用原购买引擎、数量购买及5分钟重试。非官方本地增强版。
 // @match        https://www.ea.com/*
 // @run-at       document-idle
 // @noframes
@@ -37,8 +37,16 @@ function installFodderPublicBridge(w, channel) {
         // Do not allow arbitrary queries, redirects, account endpoints, or another season.
         return !u.search || (Array.from(u.searchParams).length === 1 && u.searchParams.get('holo') === 'true');
       }
-      if (!['www.futbin.org','futbin.org'].includes(u.hostname) || u.pathname !== '/futbin/api/27/fetchPlayerInformationMinimal') return false;
+      if (!['www.futbin.org','futbin.org'].includes(u.hostname)) return false;
       const keys = Array.from(u.searchParams.keys());
+      if (u.pathname === '/futbin/api/27/getFilteredPlayers') {
+        if (keys.length !== 6 || !['platform', 'rating', 'sort', 'order', 'page', 'version'].every(key => keys.includes(key))) return false;
+        const { platform, rating, sort, order, page, version } = Object.fromEntries(u.searchParams);
+        if (!/^(PC|PS)$/.test(platform) || page !== '1' || version !== 'gold') return false;
+        if (rating === '83-99') return sort === 'rating' && order === 'desc';
+        return /^(8[3-9]|9\d)-\1$/.test(rating) && sort === platform.toLowerCase() + '_price' && order === 'asc';
+      }
+      if (u.pathname !== '/futbin/api/27/fetchPlayerInformationMinimal') return false;
       return keys.length === 2 && keys.includes('ID') && keys.includes('platform') &&
         /^\d{1,9}$/.test(u.searchParams.get('ID')) && Number(u.searchParams.get('ID')) > 0 && /^(PC|PS)$/.test(u.searchParams.get('platform'));
     } catch (_) { return false; }
@@ -102,7 +110,7 @@ function createFodderModalRetry(w) {
   'use strict';
   const d = w.document;
   const INTERVAL = 300000;
-  const VERSION = '0.5.9';
+  const VERSION = '0.5.18';
   let ready = false, failure = '', selectedModal = null, panel = null, enabled = false;
   let arm = null, active = null, ticker = null, observer = null, queued = false;
   let message = '加载循环功能…';
@@ -542,10 +550,27 @@ function patchFodderGalleryBridge(source, parser) {
   if (loaders.length !== 1 || source.includes('window.__fodderGalleryBridge='))
     throw new Error('收藏馆名单接口未唯一匹配，自由选购未接入');
   const loader = loaders[0];
-  const prices = loader.body.body.filter(n => n.type === 'TryStatement' &&
-    n.handler && source.slice(n.handler.start, n.handler.end).includes('gallery: no prices'));
-  const assignment = prices[0]?.block.body[0]?.expression;
-  const call = assignment?.type === 'AssignmentExpression' && assignment.right?.type === 'AwaitExpression' && assignment.right.argument;
+  const prices = [];
+  const reportsPriceError = node => node && source.slice(node.start, node.end).includes('gallery: no prices');
+  function findQuotes(node) {
+    if (!node || typeof node !== 'object') return;
+    if (node.type === 'TryStatement' && reportsPriceError(node.handler)) {
+      const assignment = node.block.body[0]?.expression;
+      prices.push(assignment?.type === 'AssignmentExpression' && assignment.right?.type === 'AwaitExpression'
+        ? assignment.right.argument : null);
+    }
+    // The current core starts the quote promise before reading club/ownership data.
+    // Bind the direct native call whose own catch reports this exact Gallery error.
+    if (node.type === 'CallExpression' && node.callee.type === 'MemberExpression' && !node.callee.computed &&
+        node.callee.property.name === 'catch' && node.arguments.length === 1 &&
+        /^(ArrowFunctionExpression|FunctionExpression)$/.test(node.arguments[0].type) && reportsPriceError(node.arguments[0]))
+      prices.push(node.callee.object);
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) value.forEach(findQuotes); else if (value?.type) findQuotes(value);
+    }
+  }
+  findQuotes(loader.body);
+  const call = prices[0];
   if (prices.length !== 1 || call?.type !== 'CallExpression' || call.callee.type !== 'Identifier' || call.arguments.length !== 1)
     throw new Error('收藏馆原报价接口结构已变化，自由选购未接入');
   const bridge = `\nwindow.__fodderGalleryBridge=Object.freeze({
@@ -569,23 +594,117 @@ function patchFodderGalleryBridge(source, parser) {
   return { source: output };
 }
 
-/* Recent promo selector. Public FUTBIN catalogue -> exact EA resource ID -> native card and buyer.
+/* Restore the native Gallery tab while keeping the hub's Gallery tile. */
+function patchFodderGalleryTab(source, parser) {
+  const screenId = 'fodder-gg-gallery-screen', tabId = 'fodder-gg-gallery-tab';
+  if (!source.includes('parentTabId') || source.includes(tabId)) return { source };
+  const options = { ecmaVersion: 'latest', sourceType: 'script' };
+  const controllers = [], features = [], cleanup = [], declarations = [], functions = [];
+  const properties = (object, name) => object.properties.filter(p => p.type === 'Property' && !p.computed &&
+    (p.key.name === name || p.key.value === name));
+  const property = (object, name) => {
+    const matches = properties(object, name);
+    return matches.length === 1 ? matches[0] : null;
+  };
+  const includesScreen = array => array?.type === 'ArrayExpression' && array.elements.some(e => e?.value === screenId);
+  function walk(node) {
+    if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier') {
+      declarations.push(node);
+      const call = node.init, config = call?.arguments?.[0];
+      if (call?.type === 'CallExpression' && call.callee.type === 'Identifier' && call.arguments.length === 1 &&
+          config.type === 'ObjectExpression' && property(config, 'ns')?.value.value === 'gallery') controllers.push({ node, config });
+    }
+    if (node.type === 'FunctionDeclaration') functions.push(node);
+    if (node.type === 'ObjectExpression') {
+      if (property(node, 'id')?.value.value === 'gallery') features.push(node);
+      const backend = property(node, 'backendUi')?.value;
+      if (includesScreen(backend)) cleanup.push(backend);
+    }
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) value.forEach(child => { if (child?.type) walk(child); });
+      else if (value?.type) walk(value);
+    }
+  }
+  walk(parser.parse(source, options));
+  const failure = '收藏馆侧栏接口未唯一匹配，保留 Fodder GG 内的原入口';
+  if (controllers.length !== 1 || features.length !== 1 || cleanup.length !== 1) throw new Error(failure);
+  const [{ node, config }] = controllers;
+  const factories = functions.filter(f => f.id.name === node.init.callee.name);
+  const factory = factories[0];
+  const returns = factory?.body.body.filter(s => s.type === 'ReturnStatement') || [];
+  if (factories.length !== 1 || returns.length !== 1) throw new Error(failure);
+  let api = returns[0].argument;
+  // The current factory registers the screen before returning the same controller.
+  if (api?.type === 'SequenceExpression') {
+    const [register, controller] = api.expressions, namespace = register.arguments?.[0], routes = register.arguments?.[1];
+    if (api.expressions.length !== 2 || register.type !== 'CallExpression' || register.callee.type !== 'Identifier' ||
+        register.arguments.length !== 2 || namespace?.type !== 'MemberExpression' || namespace.computed ||
+        namespace.object.name !== factory.params[0]?.name || namespace.property.name !== 'ns' ||
+        routes?.type !== 'ObjectExpression' || controller.type !== 'ObjectExpression' ||
+        !['open', 'close', 'isOpen'].every(key => {
+          const route = property(routes, key)?.value, method = property(controller, key)?.value;
+          return route?.type === 'Identifier' && method?.type === 'Identifier' && route.name === method.name;
+        })) throw new Error(failure);
+    api = controller;
+  }
+  const parent = property(config, 'parentTabId'), screen = property(config, 'screenId')?.value;
+  const label = property(config, 'label')?.value;
+  const identifies = (value, id) => value?.value === id || (value?.type === 'Identifier' &&
+    declarations.filter(d => d.id.name === value.name && d.init?.value === id).length === 1);
+  const ids = property(features[0], 'ids')?.value, mount = property(features[0], 'mount')?.value;
+  const sync = mount?.body?.body?.[0]?.expression;
+  const syncFunctions = functions.filter(f => f.id.name === sync?.callee?.name);
+  const first = syncFunctions[0]?.body.body[0]?.expression;
+  const syncChrome = first?.type === 'SequenceExpression' ? first.expressions[0] : first;
+  if (api?.type !== 'ObjectExpression' ||
+      !['mountTab', 'open', 'syncChrome'].every(name => property(api, name)) ||
+      !identifies(parent?.value, 'fodder-gg-nav-tab') || !identifies(screen, screenId) ||
+      properties(config, 'tabId').length || properties(config, 'tabHtml').length || !property(config, 'renderBody') ||
+      label?.type !== 'ArrowFunctionExpression' || label.body.arguments?.[0]?.value !== 'gallery.title' ||
+      !includesScreen(ids) || mount?.type !== 'ArrowFunctionExpression' || mount.params.length || mount.body.body?.length !== 1 ||
+      sync?.type !== 'CallExpression' || sync.callee.type !== 'Identifier' || sync.arguments.length || syncFunctions.length !== 1 ||
+      syncChrome?.type !== 'CallExpression' || syncChrome.callee.type !== 'MemberExpression' || syncChrome.callee.computed ||
+      syncChrome.callee.object.name !== node.id.name || syncChrome.callee.property.name !== 'syncChrome') throw new Error(failure);
+  const icon = '<span class="fodder-gg-tab-icon"><svg class="fodder-gg-tab-logo" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 7h8M8 11h8M8 15h5"/></svg></span>';
+  const tab = JSON.stringify(tabId);
+  const edits = [
+    { start: parent.start, end: parent.end, text: `tabId:${tab},tabHtml(){
+      const label=document.createElement('span');
+      label.className='fodder-gg-tab-label';
+      label.textContent=this.label();
+      return ${JSON.stringify(icon)}+label.outerHTML;
+    }` },
+    { start: sync.start, end: sync.start, text: `${node.id.name}.mountTab();` },
+    ...[ids, cleanup[0]].map(array => ({ start: array.start + 1, end: array.start + 1, text: `${tab},` }))
+  ];
+  let output = source;
+  for (const edit of edits.sort((a, b) => b.start - a.start)) output = output.slice(0, edit.start) + edit.text + output.slice(edit.end);
+  parser.parse(output, options);
+  return { source: output };
+}
+
+/* Card picker. Public FUTBIN data or Gallery roster -> exact EA resource ID -> native card and buyer.
  * This module never submits to Gallery, lists/sells cards, or implements transfer-market requests.
  */
 function createFodderLatestCards(w, channel) {
   'use strict';
-  const d = w.document, YEAR = 27, VERSION = '0.5.9';
+  const d = w.document, YEAR = 27, VERSION = '0.5.18';
   const MAX_PER_CARD = 20, MAX_TOTAL_COPIES = 100, RETRY_INTERVAL = 5 * 60 * 1000;
   const LIST_URL = `https://www.futbin.com/${YEAR}/squads`;
+  const FODDER_SOURCE = `https://www.futbin.com/${YEAR}/squad-building-challenges/cheapest-item-score`;
   const LIST_TTL = 10 * 60 * 1000, PRICE_TTL = 5 * 60 * 1000;
   const cacheKey = 'fg-latest-public-catalogue-v2-' + YEAR;
-  let bridgeReady = false, bridgeError = '', picker = null, dialog = null, entry = null;
+  let bridgeReady = false, bridgeError = '', galleryError = '', picker = null, dialog = null;
   let squads = [], listAt = 0, current = null, generation = 0, loading = false, listing = false;
   let variantFilter = 'all';
-  let mode = 'latest', galleryEntry = null, galleryCategory = '', selectedOnly = false;
-  const selections = { latest: { selected: new Map(), quantities: new Map(), current: null },
-    gallery: { selected: new Map(), quantities: new Map(), current: null } };
-  let entities = new Map(), selected = new Map(), quantities = new Map(), cards = new Map(), views = [], buyViews = [];
+  const entries = new Map();
+  const modeLabels = { latest: '最新卡', gallery: '自由选购', fodder: '献祭卡' };
+  let mode = 'latest', galleryCategory = '', selectedOnly = false, fodderGroups = [];
+  const selected = new Map(), quantities = new Map();
+  let selectionScope = null;
+  const lastBatch = { latest: null, gallery: null, fodder: null };
+  const selectedFrom = source => [...selected.values()].filter(c => c.source === source);
+  let entities = new Map(), cards = new Map(), views = [], buyViews = [];
   let currentRun = null, starting = false, statusTimer = null, entryTimer = null;
   const outstanding = new Map(), metadataCache = new Map(), batchCache = new Map();
   const safe = (fn, fallback = null) => { try { return fn(); } catch (_) { return fallback; } };
@@ -632,7 +751,7 @@ function createFodderLatestCards(w, channel) {
   }
   function assertYear() {
     const actual = safe(() => Number(w.APP_YEAR_SHORT));
-    if (actual && actual !== YEAR) throw new Error(`当前 Web 的版本是 FC ${actual}，与新卡来源 FC ${YEAR} 不同，已禁止混用`);
+    if (actual && actual !== YEAR) throw new Error(`当前 Web 的版本是 FC ${actual}，与球员来源 FC ${YEAR} 不同，已禁止混用`);
   }
   function publicText(url) {
     const id = 'fgnew-' + Date.now() + '-' + Math.random().toString(36).slice(2);
@@ -809,10 +928,10 @@ function createFodderLatestCards(w, channel) {
     }
     return rows;
   }
-  const variantName = c => c.source === 'gallery' ? '收藏馆准确版本' : c.variant === 'holo' ? '签名／全息版' : '普通版';
+  const variantName = c => c.source === 'gallery' ? '收藏馆准确版本' : c.source === 'fodder' ? '基础金卡' : c.variant === 'holo' ? '签名／全息版' : '普通版';
   const purchaseName = c => `${c.name} · ${variantName(c)}`;
   const filteredRows = () => selectedOnly ? Array.from(selected.values()) :
-    (batchCache.get(current?.slug)?.rows || []).filter(c => mode === 'gallery' || variantFilter === 'all' || c.variant === variantFilter);
+    (batchCache.get(current?.slug)?.rows || []).filter(c => mode !== 'latest' || variantFilter === 'all' || c.variant === variantFilter);
   function saveCatalogue() { safe(() => w.localStorage.setItem(cacheKey, JSON.stringify({ at: listAt, squads }))); }
   function parsePlayer(data, row, plat) {
     let body; try { body = typeof data === 'string' ? JSON.parse(data) : data; } catch (_) { throw new Error('FUTBIN 球员接口未返回有效 JSON，暂不可购买'); }
@@ -841,6 +960,120 @@ function createFodderLatestCards(w, channel) {
     const api = `https://www.futbin.org/futbin/api/${YEAR}/fetchPlayerInformationMinimal?ID=${row.futbinId}&platform=${plat}`;
     const value = parsePlayer(await publicText(api), row, plat);
     metadataCache.set(key, value); return value;
+  }
+  async function futbinGold(rating, plat, sort, order) {
+    const params = new URLSearchParams({ platform: plat, rating, sort, order, page: '1', version: 'gold' });
+    const raw = await publicText(`https://www.futbin.org/futbin/api/${YEAR}/getFilteredPlayers?${params}`);
+    let result;
+    try { result = JSON.parse(raw); } catch (_) { throw new Error('FUTBIN 献祭卡接口未返回有效 JSON'); }
+    if (Number(result?.errorcode) !== 200 || !Array.isArray(result.data)) throw new Error('FUTBIN 献祭卡名单无法读取，请稍后刷新');
+    return result.data;
+  }
+  function isBaseGold(row) {
+    return row?.raretype != null && Number(row.raretype) === 0 && row.signature === false;
+  }
+  function fodderRows(data, rating, plat, scope) {
+    const prefix = plat.toLowerCase() + '_';
+    const rows = new Map();
+    const priceAt = Date.now();
+    for (const row of data) {
+      if (!isBaseGold(row) || Number(row.rating) !== rating || row.isSbc || row.isObjective || Number(row.untradeable) > 0) continue;
+      const futbinId = Number(row.ID), resourceId = Number(row.resource_id);
+      const price = Number(row[prefix + 'LCPrice']), min = Number(row[prefix + 'MinPrice']), max = Number(row[prefix + 'MaxPrice']);
+      const score = Number(row.itemScore);
+      const name = norm(row.common_name || row.name || row.playername);
+      if (![futbinId, resourceId, price, min, max, score].every(n => Number.isSafeInteger(n) && n > 0) ||
+          futbinId > 999999999 || resourceId > 0x7fffffff || max < min || !name) continue;
+      const old = rows.get(resourceId);
+      if (old && (old.futbinId !== futbinId || old.price !== price || old.score !== score))
+        throw new Error(`FUTBIN ${rating} 分卡片版本或报价存在冲突，请刷新`);
+      rows.set(resourceId, { source: 'fodder', futbinId, resourceId, name, rating, score,
+        price, min, max, priceAt, platform: plat, scope, market: true, status: 'metadata', error: '' });
+    }
+    const ranked = [...rows.values()].sort((a, b) => a.price - b.price || a.futbinId - b.futbinId);
+    if (ranked.some(c => c.score !== ranked[0].score)) throw new Error(`FUTBIN ${rating} 分基础金卡的绿点分不一致，请刷新`);
+    return ranked;
+  }
+  async function refreshFodderQuotes(plat, scope, active) {
+    const base = await futbinGold('83-99', plat, 'rating', 'desc');
+    if (!active()) return;
+    const highest = Math.max(82, ...base.filter(isBaseGold).map(row => Number(row.rating))
+      .filter(rating => Number.isInteger(rating) && rating >= 83 && rating <= 99));
+    const byRating = [];
+    // The price-sorted first page holds up to 32 results. Keep at most ten per displayed rating.
+    const loadRating = async rating => fodderRows(
+      await futbinGold(`${rating}-${rating}`, plat, plat.toLowerCase() + '_price', 'asc'), rating, plat, scope);
+    for (let rating = 83; rating <= highest; rating += 2) {
+      const requests = [loadRating(rating)];
+      if (rating < highest) requests.push(loadRating(rating + 1));
+      byRating.push(...await Promise.all(requests));
+      if (!active()) return;
+    }
+    const tiers = new Map();
+    for (const rows of byRating) {
+      if (!rows.length) continue;
+      const { rating, score, price, priceAt } = rows[0];
+      tiers.set(rating, { slug: 'fodder:' + rating, rating, score, price, priceAt, rows: rows.slice(0, 10) });
+    }
+    const groups = [...tiers.values()]
+      .sort((a, b) => a.price / a.score - b.price / b.score || a.price - b.price || a.rating - b.rating).slice(0, 3);
+    if (!groups.length) throw new Error('FUTBIN 暂无 83 分及以上基础金卡的可交易报价');
+    const quotes = new Map(byRating.flat().map(c => [c.resourceId, c]));
+    const review = new Map(groups.flatMap(group => group.rows).map(c => [c.resourceId, c]));
+    for (const old of selectedFrom('fodder')) {
+      if (review.has(old.resourceId) || !tiers.has(old.rating)) continue;
+      // Refresh selections even when a card moves out of the displayed groups.
+      const c = quotes.get(old.resourceId) || await playerMetadata(old, plat, true).catch(() => null);
+      if (!active()) return;
+      if (c?.resourceId === old.resourceId && c.rating === old.rating && c.market && c.price > 0)
+        review.set(c.resourceId, { ...c });
+    }
+    showMessage('正在核对榜单及已选球员的游戏卡片…');
+    const incoming = await conceptItems([...review.keys()]);
+    if (!active()) return;
+    if (accountScope() !== scope) throw new Error('账号或平台已改变，请刷新献祭卡');
+    for (const [id, c] of review) {
+      const tier = tiers.get(c.rating);
+      c.price = tier.price;
+      c.priceAt = tier.priceAt;
+      const item = incoming.get(id);
+      const matched = item && Number(item.rating) === c.rating;
+      c.status = matched ? 'ready' : 'error';
+      c.error = matched ? '' : '游戏未匹配到同版本、同评分的球员，暂不可购买';
+      if (matched) entities.set(id, item);
+    }
+    for (const { resourceId: id } of selectedFrom('fodder')) {
+      const c = review.get(id);
+      if (eligible(c)) selected.set(id, c); else removeSelected(id);
+    }
+    return groups;
+  }
+  async function loadFodder(refreshShared = false) {
+    if (loading || !picker) return;
+    const gen = ++generation;
+    const active = () => !!picker && gen === generation;
+    loading = true; renderTabs(); updateSummary();
+    try {
+      assertYear();
+      const plat = platform(), scope = syncSharedScope();
+      if (current) renderCards(); else picker.querySelector('.fgnew-grid').replaceChildren();
+      if (refreshShared) {
+        await refreshOtherSources(plat, scope, active);
+        if (!active()) return;
+      }
+      showMessage(`读取 FUTBIN ${plat === 'PC' ? 'PC' : '主机'}市场的 FC27 基础金卡…`);
+      const groups = await refreshFodderQuotes(plat, scope, active);
+      if (!active()) return;
+      for (const group of groups) batchCache.set(group.slug, { rows: group.rows });
+      fodderGroups = groups;
+      current = groups.find(g => g.slug === current?.slug) || groups[0];
+      renderCards(); showFodderRating();
+    } catch (error) { if (active()) showMessage(error.message, true); }
+    finally { if (gen === generation) { loading = false; renderTabs(); updateSummary(); } }
+  }
+  function showFodderRating() {
+    const group = current;
+    showMessage(`${group.rating} 评分 · ${group.rows.length} 张 · ${group.rows.filter(eligible).length} 张可选 · ${group.rows[0].platform === 'PC' ? 'PC' : '主机'}参考价`);
   }
   async function conceptItems(ids) {
     assertYear();
@@ -912,34 +1145,77 @@ function createFodderLatestCards(w, channel) {
   function removeSelected(id) { selected.delete(Number(id)); quantities.delete(Number(id)); }
   function setSelectedQuantity(id, proposed) {
     id = Number(id);
-    if (!selected.has(id)) return;
+    if (selected.has(id)) applyQuantities([id], proposed);
+  }
+  function applyQuantities(ids, proposed) {
     const n = Number(proposed);
     if (!Number.isSafeInteger(n) || n < 1 || n > MAX_PER_CARD) {
       showMessage(`每张卡可购买1–${MAX_PER_CARD}张，请填写有效整数。`, true);
-      updateSummary(); return;
+      updateSummary(); return false;
     }
-    if (selectedCopyCount() - selectedQuantity(id) + n > MAX_TOTAL_COPIES) {
-      showMessage(`一次购买最多${MAX_TOTAL_COPIES}张，请减少某张卡的数量。`, true);
-      updateSummary(); return;
+    const total = ids.reduce((sum, id) => sum - selectedQuantity(id) + n, selectedCopyCount());
+    if (total > MAX_TOTAL_COPIES) {
+      const message = ids.length > 1
+        ? `一次最多${MAX_TOTAL_COPIES}张。当前已选${ids.length}种，统一数量最多设为每种${Math.floor(MAX_TOTAL_COPIES / ids.length)}张。`
+        : `一次购买最多${MAX_TOTAL_COPIES}张，请减少某张卡的数量。`;
+      showMessage(message, true);
+      updateSummary(); return false;
     }
-    quantities.set(id, n);
+    for (const id of ids) quantities.set(id, n);
     updateSummary();
+    return true;
+  }
+  function bulkQuantityControl() {
+    const group = el('fieldset', 'fgnew-bulk-qty');
+    group.setAttribute('aria-label', '批量设置购买数量');
+    group.disabled = true;
+    const field = el('input'); field.type = 'number'; field.inputMode = 'numeric';
+    field.min = '1'; field.max = String(MAX_PER_CARD); field.step = '1';
+    field.placeholder = `1–${MAX_PER_CARD}`;
+    field.setAttribute('aria-label', '每张已选卡的数量');
+    const label = el('label', '', '每卡');
+    label.append(field);
+    const apply = button('应用到已选', () => {
+      const ids = [...selected.keys()];
+      if (!loading && ids.length && applyQuantities(ids, field.value))
+        showMessage(`已将 ${ids.length} 种球员统一设为每种 ${Number(field.value)} 张。`);
+    });
+    field.addEventListener('keydown', event => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      event.stopPropagation();
+      apply.click();
+    });
+    group.append(label, apply);
+    return group;
   }
   function updateSummary() {
     if (!picker) return;
+    picker.querySelector('.fgnew-grid').inert = loading;
     const banner = picker.querySelector('.fgnew-bridge-status');
     const ready = bridgeReady && (mode !== 'gallery' || !!w.__fodderGalleryBridge);
-    if (banner) { banner.hidden = ready; setText(banner, bridgeError ? '购买接口未接入：' + bridgeError + '。收藏馆原功能不受影响。' : '正在连接原购买组件，尚不能开始购买…'); }
-    const list = Array.from(selected.values()).filter(eligible);
+    const failure = mode === 'gallery' && galleryError ? '自由选购接入失败：' + galleryError + '。请更新脚本后刷新页面。'
+      : bridgeError ? '购买接口未接入：' + bridgeError + '。收藏馆原功能不受影响。' : '';
+    if (banner) { banner.hidden = ready; setText(banner, failure || '正在连接原购买组件，尚不能开始购买…'); }
+    const list = Array.from(selected.values());
     const copies = list.reduce((sum, c) => sum + selectedQuantity(c.resourceId), 0);
     setText(picker.querySelector('.fgnew-count'), `已选 ${list.length} 种 · 合计 ${copies} 张 · 参考总价 ${format(list.reduce((sum, c) => sum + c.price * selectedQuantity(c.resourceId), 0))}`);
-    const b = picker.querySelector('.fgnew-purchase'); if (b) b.disabled = !list.length || loading || !ready;
+    const b = picker.querySelector('.fgnew-purchase'); if (b) b.disabled = !list.length || loading || listing || !ready;
+    const bulk = picker.querySelector('.fgnew-bulk-qty'); if (bulk) bulk.disabled = !list.length || loading;
     const review = picker.querySelector('.fgnew-review');
-    if (review) { setText(review, selectedOnly ? (mode === 'gallery' ? '返回球队名单' : '返回批次名单') : `查看已选（${selected.size}）`); review.classList.toggle('active', selectedOnly); }
+    if (review) {
+      const back = mode === 'gallery' ? '返回球队名单' : mode === 'fodder' ? '返回评分名单' : '返回批次名单';
+      setText(review, selectedOnly ? back : `查看已选（${selected.size}）`);
+      review.classList.toggle('active', selectedOnly);
+    }
     for (const n of picker.querySelectorAll('[data-fgnew-card]')) {
       const on = selected.has(Number(n.dataset.fgnewCard));
       n.classList.toggle('selected', on); n.setAttribute('aria-pressed', String(on));
       setText(n.querySelector('.fgnew-card-tick'), on ? '✓' : '+');
+      const picked = selected.get(Number(n.dataset.fgnewCard));
+      const note = n.querySelector('.fgnew-card-note');
+      if (note) setText(note, picked?.source && picked.source !== mode && !selectedOnly
+        ? `已从${modeLabels[picked.source]}选入 · ${format(picked.price)} 金币` : note.dataset.hint);
       const tile = n.closest('.fgnew-card-tile');
       if (!tile) continue;
       tile.classList.toggle('selected', on);
@@ -954,7 +1230,7 @@ function createFodderLatestCards(w, channel) {
     }
   }
   function renderCards() {
-    if (!picker || !current) return;
+    if (!picker || (!current && !selectedOnly)) return;
     destroyViews();
     const grid = picker.querySelector('.fgnew-grid'); grid.replaceChildren();
     const list = filteredRows();
@@ -968,14 +1244,18 @@ function createFodderLatestCards(w, channel) {
           }
           selected.set(c.resourceId, c); quantities.set(c.resourceId, 1);
         }
-        updateSummary();
+        if (selectedOnly) renderCards(); else updateSummary();
       }, 'fgnew-card');
       b.dataset.fgnewCard = String(c.resourceId || -c.futbinId); b.disabled = !eligible(c);
       b.setAttribute('aria-label', `${purchaseName(c)} ${c.rating || ''} ${c.error || ''}`);
-      b.append(el('span', 'fgnew-card-tick', '+'), nativeFace(c), el('span', 'fgnew-variant-label ' + (c.variant || 'normal'), variantName(c)), el('strong', 'fgnew-card-name', c.name));
-      b.append(el('span', 'fgnew-card-price', c.price > 0 ? format(c.price) + ' 金币' : '暂无参考价'));
+      const labelText = c.source === 'fodder' ? `${format(c.score)} 绿点分` : variantName(c);
+      b.append(el('span', 'fgnew-card-tick', '+'), nativeFace(c), el('span', 'fgnew-variant-label ' + (c.variant || 'normal'), labelText), el('strong', 'fgnew-card-name', c.name));
+      if (c.source === 'fodder') {
+        if (selectedOnly) b.append(el('span', 'fgnew-card-price', `${c.rating} 分档 · ${format(c.price)} 金币`));
+      } else b.append(el('span', 'fgnew-card-price', c.price > 0 ? format(c.price) + ' 金币' : '暂无参考价'));
       const hint = c.error || (c.source === 'gallery' && c.collected ? '已收藏／曾拥有 · 仍可购买' : c.status === 'ready' ? '点击卡面选择' : '正在核对游戏版本…');
-      b.append(el('span', 'fgnew-card-note', hint)); tile.append(b);
+      const note = el('span', 'fgnew-card-note', hint); note.dataset.hint = hint;
+      b.append(note); tile.append(b);
       const qtyBox = el('div', 'fgnew-card-qty');
       const label = el('span', 'fgnew-qty-label', '购买数量');
       const minus = button('−', () => setSelectedQuantity(c.resourceId, selectedQuantity(c.resourceId) - 1), 'fgnew-qty-minus');
@@ -996,18 +1276,29 @@ function createFodderLatestCards(w, channel) {
     const tabs = picker && picker.querySelector('.fgnew-batches'); if (!tabs) return;
     tabs.replaceChildren();
     if (mode === 'gallery') { renderGallerySelectors(tabs); return; }
-    for (const batch of squads) {
-      const b = button('', () => { if (!loading && current !== batch) loadBatch(batch); }, 'fgnew-batch');
+    for (const batch of mode === 'fodder' ? fodderGroups : squads) {
+      const b = button('', () => {
+        if (loading || current === batch) return;
+        if (mode === 'latest') { loadBatch(batch); return; }
+        current = batch; selectedOnly = false;
+        renderTabs(); renderCards(); showFodderRating();
+      }, 'fgnew-batch');
       b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', String(current?.slug === batch.slug));
       b.classList.toggle('active', current?.slug === batch.slug); b.disabled = loading;
-      b.append(el('strong', '', batch.name), el('span', '', batch.date || '按来源顺序')); tabs.append(b);
+      if (mode === 'fodder') {
+        const cost = (100 * batch.price / batch.score).toFixed(2);
+        b.append(el('strong', '', `${batch.rating} 分 · ${cost} 金币/百点`),
+          el('span', '', `统一参考价 ${format(batch.price)} 金币 · 绿点 ${format(batch.score)}`));
+      } else b.append(el('strong', '', batch.name), el('span', '', batch.date || '按来源顺序'));
+      tabs.append(b);
     }
   }
   function renderVariantFilters() {
     const host = picker && picker.querySelector('.fgnew-variants'); if (!host) return;
-    host.hidden = mode === 'gallery';
-    if (mode === 'gallery') {
-      setText(picker.querySelector('.fgnew-select-visible'), selectedOnly ? '全选已显示可购卡' : '全选本队可购卡'); return;
+    host.hidden = mode !== 'latest';
+    if (mode !== 'latest') {
+      const label = mode === 'gallery' ? '全选本队可购卡' : '全选本档可购卡';
+      setText(picker.querySelector('.fgnew-select-visible'), selectedOnly ? '全选已显示可购卡' : label); return;
     }
     const rows = batchCache.get(current?.slug)?.rows || [];
     for (const b of host.querySelectorAll('[data-variant-filter]')) {
@@ -1019,14 +1310,25 @@ function createFodderLatestCards(w, channel) {
     }
     setText(picker.querySelector('.fgnew-select-visible'), variantFilter === 'all' ? '全选本批可购卡' : '全选当前版本可购卡');
   }
-  function galleryScope() {
+  function accountScope() {
     const persona = w.services.User.getUser().getSelectedPersona();
     const id = persona?.id ?? persona?.personaId;
-    if (id == null || String(id) === '') throw new Error('无法确认收藏馆账号，请重新登录后重试');
+    if (id == null || String(id) === '') throw new Error('无法确认当前账号，请重新登录后重试');
     return String(id) + ':' + platform();
   }
+  function syncSharedScope() {
+    const scope = accountScope();
+    if (selectionScope !== scope) {
+      selected.clear(); quantities.clear();
+      selectionScope = scope;
+      current = lastBatch.latest = lastBatch.gallery = lastBatch.fodder = null;
+      fodderGroups = []; batchCache.clear(); entities.clear();
+    }
+    return scope;
+  }
   function galleryGroups() {
-    if (!w.__fodderGalleryBridge) throw new Error('收藏馆自由选购接口未接入；请刷新页面或更新适配，原收藏馆功能不受影响');
+    if (!w.__fodderGalleryBridge) throw new Error(galleryError ? '自由选购接入失败：' + galleryError + '。请更新脚本后刷新页面。'
+      : '收藏馆自由选购接口未接入；请刷新页面或更新适配，原收藏馆功能不受影响');
     const groups = w.__fodder?.gallery?.index;
     if (!Array.isArray(groups) || !groups.length || groups.some(g => !g || typeof g.slug !== 'string' ||
         !Array.isArray(g.sets) || g.sets.some(s => !s || typeof s.slug !== 'string')))
@@ -1066,13 +1368,45 @@ function createFodderLatestCards(w, channel) {
     const min = Number(range.minimum), max = Number(range.maximum);
     return Number.isFinite(min) && Number.isFinite(max) && min > 0 && max >= min;
   }
-  async function loadGallerySet(batch) {
+  async function refreshGalleryQuotes(rows, plat, scope, active) {
+    // Refresh the current team and every selected version across other teams together.
+    const all = new Map([...selectedFrom('gallery'), ...rows].map(c => [c.resourceId, c]));
+    const ids = Array.from(all.keys()), quotes = {};
+    for (let i = 0; i < ids.length; i += 200) {
+      Object.assign(quotes, await w.__fodderGalleryBridge.prices(ids.slice(i, i + 200), plat));
+      if (!active()) return;
+    }
+    const incoming = ids.length ? await conceptItems(ids) : new Map();
+    if (!active()) return;
+    if (accountScope() !== scope) throw new Error('账号或平台已改变，请重新打开自由选购');
+    const updated = new Map();
+    for (const [id, old] of all) {
+      const item = incoming.get(id);
+      const price = Number(quotes[id]) || 0;
+      const market = galleryMarketable(item, price);
+      const c = Object.assign({}, old, { price, market, platform: plat, priceAt: Date.now(), scope,
+        status: item ? 'ready' : 'error', rating: item?.rating ?? old.rating,
+        error: !item ? '游戏未匹配到同一卡片编号，暂不可购买' : !Number.isFinite(price) || price <= 0
+          ? '暂无准确版本参考价，暂不可购买' : !market ? '该版本的价格范围明确不可交易，暂不可购买' : '' });
+      if (item) entities.set(id, item);
+      cards.set(id, c); updated.set(id, c);
+      if (selected.get(id)?.source === 'gallery') { if (eligible(c)) selected.set(id, c); else removeSelected(id); }
+    }
+    return updated;
+  }
+  async function loadGallerySet(batch, refreshShared = false) {
     if (loading || !picker) return;
-    const gen = ++generation; current = batch; galleryCategory = batch.cat; loading = true;
-    renderTabs(); renderCards(); updateSummary();
+    const gen = ++generation;
+    const active = () => !!picker && gen === generation;
+    loading = true;
     try {
-      assertYear(); const plat = platform(), scope = galleryScope();
-      if (selections.gallery.scope !== scope) { selected.clear(); quantities.clear(); selections.gallery.scope = scope; }
+      assertYear(); const plat = platform(), scope = syncSharedScope();
+      current = batch; galleryCategory = batch.cat;
+      renderTabs(); renderCards(); updateSummary();
+      if (refreshShared) {
+        await refreshOtherSources(plat, scope, active);
+        if (!active()) return;
+      }
       showMessage(`读取 ${batch.name}；已收藏／曾拥有的球员也可选择…`);
       const set = await w.__fodderGalleryBridge.load(batch.cat, batch.setSlug);
       if (!picker || gen !== generation) return;
@@ -1081,47 +1415,28 @@ function createFodderLatestCards(w, channel) {
       const rows = set.cards.map(c => ({ source: 'gallery', resourceId: c.id, name: String(c.name || c.id), rating: c.rating,
         collected: c.collected === true, batch: batch.slug, scope, status: 'loading', error: '' }));
       batchCache.set(batch.slug, { rows }); renderCards();
-      // Refresh the current team and every selected version across other teams together.
-      const all = new Map([...selected.values(), ...rows].map(c => [c.resourceId, c]));
-      const ids = Array.from(all.keys()), quotes = {};
-      for (let i = 0; i < ids.length; i += 200) {
-        Object.assign(quotes, await w.__fodderGalleryBridge.prices(ids.slice(i, i + 200), plat));
-        if (!picker || gen !== generation) return;
-      }
-      const incoming = ids.length ? await conceptItems(ids) : new Map();
-      if (!picker || gen !== generation) return;
-      if (galleryScope() !== scope) throw new Error('账号或平台已改变，请重新打开自由选购');
-      const updated = new Map();
-      for (const [id, old] of all) {
-        const item = incoming.get(id);
-        const price = Number(quotes[id]) || 0;
-        const market = galleryMarketable(item, price);
-        const c = Object.assign({}, old, { price, market, platform: plat, priceAt: Date.now(), scope,
-          status: item ? 'ready' : 'error', rating: item?.rating ?? old.rating,
-          error: !item ? '游戏未匹配到同一卡片编号，暂不可购买' : !Number.isFinite(price) || price <= 0
-            ? '暂无准确版本参考价，暂不可购买' : !market ? '该版本的价格范围明确不可交易，暂不可购买' : '' });
-        if (item) entities.set(id, item); else entities.delete(id);
-        cards.set(id, c); updated.set(id, c);
-        if (selected.has(id)) { if (eligible(c)) selected.set(id, c); else removeSelected(id); }
-      }
+      const updated = await refreshGalleryQuotes(rows, plat, scope, active);
+      if (!active()) return;
       batchCache.set(batch.slug, { rows: rows.map(c => updated.get(c.resourceId)) });
       renderCards(); showMessage(`${batch.name} · ${rows.length} 张 · ${rows.filter(c => eligible(updated.get(c.resourceId))).length} 张可选。切换球队会保留选择；买到后留在未分配区，不提交收藏馆。`);
     } catch (error) { if (picker && gen === generation) showMessage(error.message, true); }
     finally { if (gen === generation) { loading = false; renderTabs(); renderVariantFilters(); updateSummary(); } }
   }
-  function loadGallery() {
+  function loadGallery(refreshShared = false) {
     try {
       const groups = galleryGroups(), group = groups.find(g => g.slug === current?.cat) || groups.find(g => g.sets.length);
       if (!group) throw new Error('收藏馆暂无球队名单');
       const set = group.sets.find(s => s.slug === current?.setSlug) || group.sets[0];
-      loadGallerySet(galleryBatch(group, set));
+      loadGallerySet(galleryBatch(group, set), refreshShared);
     } catch (error) { showMessage(error.message, true); updateSummary(); }
   }
   async function loadBatch(batch, force = false) {
     if (loading || !picker) return;
-    const gen = ++generation; current = batch; loading = true; renderTabs(); renderCards(); updateSummary();
+    const gen = ++generation, active = () => picker && gen === generation;
+    loading = true;
     try {
-      assertYear(); const plat = platform();
+      assertYear(); const plat = platform(), scope = syncSharedScope();
+      current = batch; renderTabs(); renderCards(); updateSummary();
       let cached = batchCache.get(batch.slug);
       if (!cached || force || cached.platform !== plat || Date.now() - cached.at > LIST_TTL || cached.holoFailed) {
         showMessage(`读取 ${batch.name} 的普通版和签名／全息版名单…`);
@@ -1158,6 +1473,7 @@ function createFodderLatestCards(w, channel) {
           const index = cursor++, row = cached.rows[index];
           try { out[index] = await playerMetadata(row, plat, force); }
           catch (error) { out[index] = Object.assign({}, row, { status: 'error', error: error.message }); }
+          if (!active()) return;
           done++; showMessage(`正在核对 ${batch.name}：${done}/${cached.rows.length} 张（含签名／全息版，${plat === 'PC' ? 'PC' : '主机'}价格）`);
           await sleep(160);
         }
@@ -1166,19 +1482,27 @@ function createFodderLatestCards(w, channel) {
       if (!picker || gen !== generation) return;
       cached.rows = checkVariantIds(out.filter(Boolean));
       const ids = Array.from(new Set(cached.rows.filter(c => c.status !== 'error').map(c => c.resourceId).filter(Boolean)));
-      if (ids.length) {
-        const incoming = await conceptItems(ids);
-        if (!picker || gen !== generation) return;
-        for (const [id, item] of incoming) entities.set(id, item);
-      }
+      const incoming = ids.length ? await conceptItems(ids) : new Map();
+      if (!active()) return;
+      if (accountScope() !== scope) throw new Error('账号或平台已改变，请重新打开选卡面板');
+      const checkedLatest = new Set();
       for (const c of cached.rows) {
-        if (c.status === 'error') { if (c.resourceId) removeSelected(c.resourceId); continue; }
-        const entity = entities.get(c.resourceId);
+        c.source = 'latest'; c.scope = scope;
+        const picked = selected.get(c.resourceId);
+        const same = picked?.source === 'latest' && picked.futbinId === c.futbinId && picked.variant === c.variant;
+        if (same) checkedLatest.add(c.futbinId);
+        if (c.status === 'error') { if (same) removeSelected(c.resourceId); continue; }
+        const entity = incoming.get(c.resourceId);
+        if (entity) entities.set(c.resourceId, entity);
         c.status = entity ? 'ready' : 'error';
         if (!entity) c.error = '游戏未匹配到同一卡片编号，暂不可购买';
         if (entity && Number.isFinite(Number(entity.rating))) c.rating = Number(entity.rating);
         cards.set(c.resourceId, c);
-        if (selected.has(c.resourceId)) { if (eligible(c)) selected.set(c.resourceId, c); else removeSelected(c.resourceId); }
+        if (same) { if (eligible(c)) selected.set(c.resourceId, c); else removeSelected(c.resourceId); }
+      }
+      if (force) {
+        await refreshOtherSources(plat, scope, active, checkedLatest);
+        if (!active()) return;
       }
       const count = cached.rows.filter(eligible).length;
       renderCards();
@@ -1187,9 +1511,32 @@ function createFodderLatestCards(w, channel) {
     } catch (error) { if (picker && gen === generation) showMessage(error.message, true); }
     finally { if (gen === generation) { loading = false; renderTabs(); renderVariantFilters(); updateSummary(); } }
   }
+  async function refreshOtherSources(plat, scope, active, checkedLatest = new Set()) {
+    if (mode !== 'gallery' && selectedFrom('gallery').length) {
+      await refreshGalleryQuotes([], plat, scope, active);
+      if (!active()) return;
+    }
+    if (mode !== 'fodder' && selectedFrom('fodder').length) {
+      await refreshFodderQuotes(plat, scope, active);
+      if (!active()) return;
+    }
+    for (const old of selectedFrom('latest')) {
+      if (checkedLatest.has(old.futbinId)) continue;
+      showMessage('正在刷新清单中的最新卡报价…');
+      const card = await playerMetadata(old, plat, true);
+      if (!active()) return;
+      if (accountScope() !== scope) throw new Error('账号或平台已改变，请重新打开选卡面板');
+      if (selected.get(old.resourceId) !== old) continue;
+      card.status = 'ready';
+      if (card.resourceId !== old.resourceId || !eligible(card)) { removeSelected(old.resourceId); continue; }
+      selected.set(card.resourceId, card);
+      const group = batchCache.get(old.batch);
+      if (group) group.rows = group.rows.map(row => row.futbinId === old.futbinId ? card : row);
+    }
+  }
   async function loadList(force = false) {
     if (loading || listing || !picker) return;
-    listing = true; const ownerPicker = picker;
+    listing = true; const ownerPicker = picker; updateSummary();
     try {
       assertYear(); platform();
       if (force || !squads.length || Date.now() - listAt > LIST_TTL) {
@@ -1200,42 +1547,25 @@ function createFodderLatestCards(w, channel) {
       }
       if (!picker) return;
       const batch = squads.find(s => s.slug === current?.slug) || squads[0];
-      if (force && selected.size) {
-        const plat = platform();
-        for (const old of Array.from(selected.values()).filter(c => c.batch !== batch.slug)) {
-          showMessage('刷新跨批次所选球员的价格…');
-          try {
-            const c = await playerMetadata(old, plat, true);
-            if (c.resourceId !== old.resourceId || !c.market || !entities.has(c.resourceId)) { removeSelected(old.resourceId); continue; }
-            c.status = 'ready'; cards.set(c.resourceId, c); selected.set(c.resourceId, c);
-            const group = batchCache.get(c.batch);
-            if (group) group.rows = group.rows.map(r => r.resourceId === c.resourceId ? c : r);
-          } catch (_) { removeSelected(old.resourceId); }
-        }
-      }
       renderTabs(); await loadBatch(batch, force);
     } catch (error) { if (picker === ownerPicker) showMessage(error.message, true); }
-    finally { if (picker === ownerPicker || !picker) listing = false; }
+    finally { if (picker === ownerPicker) { listing = false; updateSummary(); } }
   }
   function closePicker() {
     if (dialog) { closeDialog(); if (dialog) return; }
-    selections[mode].current = current;
+    lastBatch[mode] = current;
     generation++; loading = false; listing = false;
     if (picker) picker.remove(); picker = null; destroyViews();
+    const entry = entries.get(mode);
     if (entry) { entry.classList.remove('fgnew-entry-open'); entry.setAttribute('aria-expanded', 'false'); }
-    if (galleryEntry) { galleryEntry.classList.remove('fgnew-entry-open'); galleryEntry.setAttribute('aria-expanded', 'false'); }
   }
   function openPicker(nextMode = 'latest') {
     if (picker) return;
-    if (nativeBusy()) { w.alert('当前已有购买任务，请先停止或等待它结束，再打开最新卡。'); return; }
+    if (nativeBusy()) { w.alert('当前已有购买任务，请先停止或等待它结束。'); return; }
     mode = nextMode; selectedOnly = false;
-    ({ selected, quantities, current } = selections[mode]);
-    if (mode === 'gallery') {
-      try {
-        if (selections.gallery.scope !== galleryScope()) { selected.clear(); quantities.clear(); current = null; }
-      } catch (error) { w.alert(error.message); return; }
-    }
-    const gallery = mode === 'gallery', titleText = gallery ? '自由选购' : '最新卡';
+    current = lastBatch[mode];
+    try { syncSharedScope(); } catch (error) { w.alert(error.message); return; }
+    const gallery = mode === 'gallery', fodder = mode === 'fodder', titleText = modeLabels[mode];
     installStyles();
     picker = el('div', 'fgnew-overlay'); picker.id = 'fgnew-picker-overlay';
     const shell = el('section', 'fgnew-shell'); shell.setAttribute('role', 'dialog'); shell.setAttribute('aria-modal', 'true');
@@ -1243,20 +1573,22 @@ function createFodderLatestCards(w, channel) {
     const header = el('header', 'fgnew-header');
     const topTabs = el('div', 'fgnew-mode-tabs');
     const switchTo = target => { closePicker(); if (!picker) openPicker(target); };
-    topTabs.append(button('收藏馆', closePicker), button('自由选购', () => switchTo('gallery'), gallery ? 'active' : ''),
-      button('最新卡', () => switchTo('latest'), gallery ? '' : 'active')); header.append(topTabs, button('关闭', closePicker));
+    topTabs.append(button('收藏馆', closePicker));
+    for (const target of ['gallery', 'latest', 'fodder'])
+      topTabs.append(button(modeLabels[target], () => switchTo(target), mode === target ? 'active' : ''));
+    header.append(topTabs, button('关闭', closePicker));
     const intro = el('div', 'fgnew-intro');
     const title = el('div'); title.append(el('h2', '', titleText), el('p', '', gallery
-      ? '收藏馆全部球队 · 跨队累计选择 · 已收藏／曾拥有也可购买'
-      : '最近3批活动阵容 · 普通版与签名／全息版均可选择'));
-    intro.append(title); if (!gallery) intro.append(link('FUTBIN 来源', LIST_URL));
+      ? '收藏馆全部球队 · 已收藏也可选 · 三个选卡页共用清单'
+      : fodder ? '83 分起的基础金卡 · 每档最多 10 张 · 三个选卡页共用清单' : '最近3批活动阵容 · 普通版和签名／全息版分别选入共用清单'));
+    intro.append(title); if (!gallery) intro.append(link('FUTBIN 来源', fodder ? FODDER_SOURCE : LIST_URL));
     const tabs = el('div', 'fgnew-batches'); tabs.setAttribute('role', 'tablist');
     const tools = el('div', 'fgnew-tools');
     tools.append(button('全选本批可购卡', () => {
       if (loading || !current) return;
       for (const c of filteredRows()) {
         if (!eligible(c)) continue;
-        if (selected.has(c.resourceId)) { selected.set(c.resourceId, c); continue; }
+        if (selected.has(c.resourceId)) continue;
         if (selectedCopyCount() >= MAX_TOTAL_COPIES) break;
         selected.set(c.resourceId, c); quantities.set(c.resourceId, 1);
       }
@@ -1266,22 +1598,23 @@ function createFodderLatestCards(w, channel) {
       showMessage(selectedOnly ? '以下为已选球员，可逐张调整数量或取消选择。' : '点击卡面选择球员，切换名单会保留已选球员。');
     }, 'fgnew-review'),
       button('清空选择', () => { selected.clear(); quantities.clear(); if (selectedOnly) renderCards(); else updateSummary(); }),
-      button(gallery ? '刷新球队 / 价格' : '刷新批次 / 价格', () => gallery ? loadGallery() : loadList(true)));
+      button(gallery ? '刷新球队 / 价格' : fodder ? '刷新榜单 / 价格' : '刷新批次 / 价格',
+        () => gallery ? loadGallery(true) : fodder ? loadFodder(true) : loadList(true)));
+    if (fodder) tools.append(bulkQuantityControl());
     const variants = el('div', 'fgnew-variants'); variants.setAttribute('role', 'group'); variants.setAttribute('aria-label', '卡片版本筛选');
     for (const type of ['all', 'normal', 'holo']) {
       const b = button('', () => { if (loading) return; variantFilter = type; renderCards(); }, 'fgnew-variant-filter');
       b.dataset.variantFilter = type; variants.append(b);
     }
-    const message = el('div', 'fgnew-message', '准备读取新卡…'); message.setAttribute('role', 'status');
+    const message = el('div', 'fgnew-message', '准备读取球员…'); message.setAttribute('role', 'status');
     const bridgeBanner = el('div', 'fgnew-bridge-status fgnew-message fgnew-error'); bridgeBanner.setAttribute('role', 'status');
     const grid = el('div', 'fgnew-grid');
     const footer = el('footer', 'fgnew-footer');
     footer.append(el('div', 'fgnew-count', '已选 0 种 · 合计 0 张'), button('购买所选球员', openPurchase, 'primary fgnew-purchase'));
     shell.append(header, intro, tabs, variants, tools, message, bridgeBanner, grid, footer); picker.append(shell); d.body.append(picker);
     renderVariantFilters();
+    const entry = entries.get(mode);
     if (entry) { entry.classList.add('fgnew-entry-open'); entry.setAttribute('aria-expanded', 'true'); }
-    if (galleryEntry) { galleryEntry.classList.toggle('fgnew-entry-open', gallery); galleryEntry.setAttribute('aria-expanded', String(gallery)); }
-    if (gallery && entry) { entry.classList.remove('fgnew-entry-open'); entry.setAttribute('aria-expanded', 'false'); }
     picker.addEventListener('click', e => { if (e.target === picker) closePicker(); });
     picker.addEventListener('keydown', e => {
       // Keep the existing site's Enter shortcuts from starting a separate unrelated operation.
@@ -1289,7 +1622,7 @@ function createFodderLatestCards(w, channel) {
       else if (e.key === 'Enter' || e.key === ' ') e.stopPropagation();
     });
     if (!bridgeReady && bridgeError) showMessage('新卡购买接口未接入：' + bridgeError, true);
-    if (gallery) loadGallery(); else loadList(false);
+    if (gallery) loadGallery(); else if (fodder) loadFodder(); else loadList(false);
   }
   function closeDialog() {
     if (!dialog) return;
@@ -1356,22 +1689,26 @@ function createFodderLatestCards(w, channel) {
     return { element: host, paint, disable(value) { low.disabled = high.disabled = value; host.classList.toggle('disabled', value); if (value) release(); } };
   }
   function openPurchase() {
-    if (dialog || loading || nativeBusy()) return;
+    if (dialog || loading || listing || nativeBusy()) return;
     let prefs; try { assertYear(); prefs = nativePreferences(); } catch (e) { showMessage(e.message, true); return; }
     // Freeze one row per distinct EA resource ID. Quantity is tracked separately and we send
     // a single instance of each card per native buying round; the engine rejects duplicate IDs.
-    const targets = Array.from(selected.values()).filter(eligible)
+    if ([...selected.values()].some(c => !eligible(c))) {
+      showMessage('清单中有卡片尚未核对，请刷新价格后重试。', true); return;
+    }
+    const targets = Array.from(selected.values())
       .map(c => Object.assign({}, c, { need: selectedQuantity(c.resourceId) }));
     if (!targets.length) return;
     const totalCopies = targets.reduce((n, c) => n + c.need, 0);
     if (totalCopies > MAX_TOTAL_COPIES) { showMessage('本次购买数量超过100张，请减少数量。', true); return; }
     const multi = targets.some(c => c.need > 1);
     if (targets.some(c => c.platform !== platform())) { showMessage('价格平台已改变，请先刷新价格', true); return; }
-    if (targets.some(c => c.source === 'gallery' && c.scope !== galleryScope())) { showMessage('账号已改变，请重新打开自由选购', true); return; }
+    if (targets.some(c => c.scope && c.scope !== safe(accountScope))) { showMessage('账号已改变，请重新打开选卡面板', true); return; }
     if (targets.some(c => Date.now() - c.priceAt > PRICE_TTL)) { showMessage('所选卡的参考价格已超过5分钟，请先刷新价格后重新确认', true); return; }
     const ownDialog = dialog = el('div', 'fgnew-overlay fgnew-buy-overlay'); ownDialog.id = 'fgnew-buy-overlay';
     const modal = el('section', 'fgnew-shell fgnew-buy-shell'); modal.dataset.fgLatestBuy = 'true';
-    const purchaseTitle = mode === 'gallery' ? '自由选购购买' : '最新卡购买';
+    const purchaseTitle = targets.some(c => c.source !== mode)
+      ? '自定义清单购买' : modeLabels[mode] + '购买';
     modal.setAttribute('role', 'dialog'); modal.setAttribute('aria-modal', 'true'); modal.setAttribute('aria-label', purchaseTitle);
     const head = el('header', 'fgnew-header'); head.append(el('h2', '', purchaseTitle));
     const body = el('div', 'fgnew-buy-body'), tableWrap = el('div', 'fgnew-buy-table');
@@ -1560,14 +1897,14 @@ function createFodderLatestCards(w, channel) {
         ownDialog.style.zIndex = ''; if (dialog === ownDialog && picker) picker.style.zIndex = '';
         if (!consent) return;
         if (dialog !== ownDialog || !ownDialog.isConnected) return;
-        if (targets.some(c => c.source === 'gallery' && c.scope !== galleryScope())) throw new Error('账号或平台已改变，请重新选卡');
+        if (targets.some(c => c.scope && c.scope !== safe(accountScope))) throw new Error('账号或平台已改变，请重新选卡');
         if (targets.some(c => Date.now() - c.priceAt > PRICE_TTL)) throw new Error('参考价格已过期，请关闭窗口、刷新价格并重新确认');
         const frozenPrefs = Object.freeze(Object.assign({}, prefs));
         const task = purchaseTask = { running:true, stopping:false, stopped:null, stop:() => stopTask() };
         currentRun = task;
         ownTimer = statusTimer = w.setInterval(paintRun, 1000);
         while (!task.stopping && dialog === ownDialog) {
-          if (targets.some(c => c.source === 'gallery' && c.scope !== galleryScope())) throw new Error('账号或平台已改变，已停止后续购买');
+          if (targets.some(c => c.scope && c.scope !== safe(accountScope))) throw new Error('账号或平台已改变，已停止后续购买');
           const stillNeeded = targets.filter(c => (boughtCounts.get(c.resourceId) || 0) < c.need);
           if (!stillNeeded.length) break;
           round++; purchasedThisRound = new Set();
@@ -1648,7 +1985,7 @@ function createFodderLatestCards(w, channel) {
       /^(?:套装|套裝|Sets?|完成套装|完成套裝|Complete\s+Sets?)$/i
     ];
     const kind = n => types.findIndex(re => re.test(txt(n)));
-    const isCandidate = n => !n.closest('.fgnew-overlay,#fgnew-latest-tab') &&
+    const isCandidate = n => !n.closest('.fgnew-overlay,.fgnew-entry') &&
       txt(n).length <= 40 && kind(n) >= 0 && isVisible(n);
     const controls = Array.from(d.querySelectorAll('button,[role="tab"],[role="button"],a,[class*="tab"]'))
       .filter(isCandidate);
@@ -1676,45 +2013,127 @@ function createFodderLatestCards(w, channel) {
     }
     return null;
   }
+
+  // Use the full single-card opportunity list from the Gallery, including while a level plan is open.
+  function rankScoreCards(upgrades, owned, bought, minimum) {
+    const excluded = new Set([...owned.map(card => Number(card.id)), ...bought.map(Number)]);
+    const cards = new Map();
+    for (const upgrade of upgrades) {
+      const id = Number(upgrade?.id), price = Number(upgrade?.price), gain = Number(upgrade?.gain);
+      if (!Number.isSafeInteger(id) || id <= 0 || excluded.has(id)) continue;
+      const previous = cards.get(id);
+      if (previous && (previous.price !== price || previous.gain !== gain)) {
+        cards.delete(id);
+        excluded.add(id);
+        continue;
+      }
+      cards.set(id, { id, price, gain });
+    }
+    return [...cards.values()].filter(card => Number.isSafeInteger(card.price) && card.price > 0 &&
+      card.price >= minimum && Number.isSafeInteger(card.gain) && card.gain > 0)
+      .sort((a, b) => b.gain / b.price - a.gain / a.price || a.price - b.price || a.id - b.id);
+  }
+
+  let scorePanel, scoreMinimum, scoreResults, scoreRenderKey;
+  function renderScoreRanking() {
+    if (!scorePanel?.open) return;
+    const core = w.__fodder, gallery = core?.gallery, opp = gallery?.opp;
+    const minimum = scoreMinimum.valueAsNumber, persona = safe(() => w.services.User.getUser().getSelectedPersona());
+    const market = safe(platform), nativeMarket = market === 'PC' ? 'pc' : market === 'PS' ? 'console' : null;
+    const bound = !!(persona?.id != null && nativeMarket && core?.personaHash &&
+      core.personaHashFor === String(persona.id) && ['f', 'g'].some(tier =>
+        opp?.base === [core.personaHash, tier, nativeMarket].join('|')));
+    let message = '';
+    if (!Number.isSafeInteger(minimum) || minimum < 1) message = '请输入大于零的整数卡价。';
+    else if (opp?.loading) message = '图鉴正在更新候选卡…';
+    else if (!bound || opp.error || opp.unavailable || !Array.isArray(opp.data?.upgrades) ||
+        !Array.isArray(opp.owned) || !Array.isArray(gallery.bought) || !(gallery.cardInfo instanceof Map))
+      message = '当前账号或平台的逐卡数据尚未就绪，请同步图鉴后重试。';
+    if (message) {
+      scoreRenderKey = null;
+      setText(scoreResults, message);
+      return;
+    }
+    const key = [minimum, opp.data.upgrades, opp.owned, gallery.bought, gallery.bought.length,
+      gallery.cardInfo, core.config?.rarities, opp.base];
+    if (scoreRenderKey && key.every((value, index) => value === scoreRenderKey[index])) return;
+    scoreRenderKey = key;
+    const ranked = rankScoreCards(opp.data.upgrades, opp.owned, gallery.bought, minimum);
+    if (!ranked.length) {
+      setText(scoreResults, '当前图鉴没有达到最低卡价且能增加分数的单卡。');
+      return;
+    }
+    const table = el('table');
+    const head = table.createTHead().insertRow(), body = table.createTBody();
+    for (const title of ['球员版本', '参考价', '预计加分', '每万金币加分']) {
+      const th = el('th', '', title); th.scope = 'col'; head.append(th);
+    }
+    for (const { id, price, gain } of ranked) {
+      const meta = gallery.cardInfo.get(id), row = body.insertRow();
+      row.dataset.resourceId = String(id);
+      const version = [meta?.rating, core.config?.rarities?.[meta?.rare], 'ID ' + id].filter(Boolean);
+      row.insertCell().append(el('strong', '', meta?.name || '球员'), el('small', '', version.join(' · ')));
+      for (const value of [price, gain, gain * 10000 / price]) row.insertCell().textContent = format(value);
+    }
+    scoreResults.replaceChildren(table);
+  }
+  function attachScoreRanking() {
+    const screen = d.getElementById('fodder-gg-gallery-screen');
+    const forms = w.__fodder?.gallery?.topTab === 'pts' && screen?.querySelectorAll('.fdk-gl-flat:has(.fdk-lv-cards) > form.fdk-lv-add');
+    if (forms?.length !== 1) {
+      scorePanel?.remove(); scorePanel = null; scoreRenderKey = null;
+      return;
+    }
+    if (!scorePanel) {
+      scorePanel = el('details', 'fgnew-score-ranking');
+      const label = el('label', '', '最低卡价（金币）');
+      scoreMinimum = el('input'); scoreMinimum.type = 'number'; scoreMinimum.min = '1'; scoreMinimum.step = '1';
+      scoreMinimum.value = '10000'; label.append(scoreMinimum);
+      scoreResults = el('div', 'fgnew-score-results');
+      scorePanel.append(el('summary', '', '大卡性价比排行'), label, scoreResults);
+      scorePanel.addEventListener('toggle', renderScoreRanking);
+      scoreMinimum.addEventListener('input', renderScoreRanking);
+    }
+    if (forms[0].nextElementSibling !== scorePanel) forms[0].after(scorePanel);
+    renderScoreRanking();
+  }
   function attachEntry() {
     if (!d.body || !w.services?.Item || !w.repositories) return;
+    attachScoreRanking();
     const hit = findGalleryTabRow();
-    if (!hit) { if (entry) entry.hidden = true; if (galleryEntry) galleryEntry.hidden = true; return; }
-    if (!entry) {
-      entry = button('最新卡', event => { event.stopPropagation(); openPicker(); }, 'fgnew-entry');
-      entry.id = 'fgnew-latest-tab'; entry.title = '最近3批活动阵容，含普通版及签名／全息版';
-      entry.setAttribute('aria-haspopup', 'dialog'); entry.setAttribute('aria-controls', 'fgnew-picker-overlay');
-      entry.setAttribute('aria-expanded', 'false');
-      entry.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') event.stopPropagation(); });
+    if (!hit) { for (const entry of entries.values()) entry.hidden = true; return; }
+    let slot = hit.slot;
+    for (const target of Object.keys(modeLabels)) {
+      let entry = entries.get(target);
+      if (!entry) {
+        entry = button(modeLabels[target], event => { event.stopPropagation(); openPicker(target); }, 'fgnew-entry');
+        entry.id = `fgnew-${target}-tab`;
+        entry.setAttribute('aria-haspopup', 'dialog'); entry.setAttribute('aria-controls', 'fgnew-picker-overlay');
+        entry.setAttribute('aria-expanded', 'false');
+        entry.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') event.stopPropagation(); });
+        entries.set(target, entry);
+      }
+      if (entry.parentElement !== hit.row || entry.previousElementSibling !== slot) {
+        slot.insertAdjacentElement('afterend', entry);
+        const css = w.getComputedStyle(hit.sample);
+        for (const key of ['fontFamily','fontSize','fontWeight','lineHeight','letterSpacing']) entry.style[key] = css[key];
+      }
+      entry.hidden = false;
+      slot = entry;
     }
-    // Copy visual typography only, never clone native handlers, route IDs or React/Preact props.
-    // No absolute coordinates: the new control flows after Sets and reflows with the native row.
-    if (entry.parentElement !== hit.row || entry.previousElementSibling !== hit.slot) {
-      hit.slot.insertAdjacentElement('afterend', entry);
-      const css = w.getComputedStyle(hit.sample);
-      for (const key of ['fontFamily','fontSize','fontWeight','lineHeight','letterSpacing']) entry.style[key] = css[key];
-      entry.style.removeProperty('left'); entry.style.removeProperty('top');
-    }
-    entry.hidden = false;
-    if (!galleryEntry) {
-      galleryEntry = button('自由选购', event => { event.stopPropagation(); openPicker('gallery'); }, 'fgnew-entry');
-      galleryEntry.id = 'fgnew-gallery-tab'; galleryEntry.title = '跨队选择收藏馆球员，含已收藏／曾拥有的准确版本';
-      galleryEntry.setAttribute('aria-haspopup', 'dialog'); galleryEntry.setAttribute('aria-controls', 'fgnew-picker-overlay');
-      galleryEntry.setAttribute('aria-expanded', 'false');
-      galleryEntry.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') event.stopPropagation(); });
-    }
-    if (galleryEntry.parentElement !== hit.row || galleryEntry.previousElementSibling !== entry) entry.insertAdjacentElement('afterend', galleryEntry);
-    galleryEntry.hidden = false;
   }
   function installStyles() {
     if (d.getElementById('fgnew-styles')) return;
     const style = el('style'); style.id = 'fgnew-styles';
     style.textContent = `
-#fgnew-latest-tab,#fgnew-gallery-tab{position:relative;inset:auto;display:inline-flex;align-items:center;justify-content:center;align-self:stretch;flex:0 0 auto;vertical-align:middle;box-sizing:border-box;margin:0 0 0 8px;padding:8px 4px;min-height:0;height:auto;width:auto;font-family:inherit;font-size:14px;font-weight:600;line-height:1.4;background:transparent;color:inherit;opacity:.7;border:0;border-bottom:2px solid transparent;border-radius:0;box-shadow:none;white-space:nowrap;cursor:pointer;text-transform:none}
-#fgnew-latest-tab:hover,#fgnew-latest-tab:focus-visible,#fgnew-latest-tab.fgnew-entry-open,#fgnew-gallery-tab:hover,#fgnew-gallery-tab:focus-visible,#fgnew-gallery-tab.fgnew-entry-open{color:#e9edf4;opacity:1;border-bottom-color:#16c79a;background:transparent}
+.fgnew-score-ranking{margin:12px 0;padding:10px 14px;border:1px solid #8793a452;border-radius:10px;color:inherit;background:#11192366}
+.fgnew-score-ranking summary{cursor:pointer;font-weight:600}.fgnew-score-ranking label{display:inline-flex;align-items:center;gap:8px;margin:12px 0}.fgnew-score-ranking input{width:8em;padding:5px 8px;color:inherit;background:#171c28;border:1px solid #697587;border-radius:5px}
+.fgnew-score-results{max-height:50vh;overflow:auto;font-variant-numeric:tabular-nums}.fgnew-score-results table{width:100%;border-collapse:collapse}.fgnew-score-results th,.fgnew-score-results td{padding:6px;text-align:right}.fgnew-score-results th{position:sticky;top:0;background:#1e2736;color:#e9edf4}.fgnew-score-results td{border-top:1px solid #8793a433}.fgnew-score-results :is(td,th):first-child{text-align:left}.fgnew-score-results small{display:block;opacity:.75}
+button.fgnew-entry{position:relative;inset:auto;display:inline-flex;align-items:center;justify-content:center;align-self:stretch;flex:0 0 auto;vertical-align:middle;box-sizing:border-box;margin:0 0 0 8px;padding:8px 4px;min-height:0;height:auto;width:auto;font-family:inherit;font-size:14px;font-weight:600;line-height:1.4;background:transparent;color:inherit;opacity:.7;border:0;border-bottom:2px solid transparent;border-radius:0;box-shadow:none;white-space:nowrap;cursor:pointer;text-transform:none}
+button.fgnew-entry:hover,button.fgnew-entry:focus-visible,button.fgnew-entry.fgnew-entry-open{color:#e9edf4;opacity:1;border-bottom-color:#16c79a;background:transparent}
 .fgnew-gallery-label{display:flex;align-items:center;gap:8px;min-width:0;flex:1;font-size:12px;white-space:nowrap}.fgnew-gallery-label select{min-width:0;flex:1;width:100%;padding:8px;color:#e9edf4;background:#172536;border:1px solid #435165;border-radius:6px}
 .fgnew-variants{display:flex;gap:8px;padding:5px 22px;flex:none;flex-wrap:wrap}.fgnew-variant-filter.fgnew-btn{font-size:12px;padding:4px 12px;min-height:28px;border-radius:18px}.fgnew-variant-label{font-size:10px;line-height:16px;color:#a2b2c4;border:1px solid #435165;border-radius:4px;padding:1px 8px}.fgnew-variant-label.holo{color:#ccbbff;border-color:#8879bd;background:#6b52a322}.fgnew-message{white-space:pre-line}.fgnew-empty{grid-column:1/-1;color:#9eafc0;font-size:13px;padding:24px;text-align:center}
-#fgnew-latest-tab[hidden],#fgnew-gallery-tab[hidden]{display:none!important}
+.fgnew-entry[hidden]{display:none!important}
 .fgnew-overlay{position:fixed;inset:0;z-index:100000;display:flex;align-items:center;justify-content:center;background:rgba(2,8,15,.75);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;color:#e9edf4}
 .fgnew-overlay *{box-sizing:border-box}.fgnew-overlay [hidden]{display:none!important}
 .fgnew-shell{width:min(1120px,95vw);height:min(900px,92vh);max-height:94vh;background:linear-gradient(130deg,#171d29,#0e1d25);border:1px solid #3b4656;border-radius:20px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 80px #0007}
@@ -1722,10 +2141,12 @@ function createFodderLatestCards(w, channel) {
 .fgnew-header h2,.fgnew-intro h2{font-size:20px;font-weight:700;margin:0;line-height:1.5;color:#e9edf4}
 .fgnew-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;position:relative;padding:8px 15px;min-height:34px;width:auto;border:1px solid #ffffff20;border-radius:7px;background:#ffffff06;color:#e9edf4;font:600 13px/1.5 inherit;cursor:pointer;white-space:normal;text-transform:none;box-shadow:none}
 .fgnew-btn:hover{background:#ffffff13}.fgnew-btn:disabled{opacity:.45;cursor:default}.fgnew-btn.primary{background:#0db98b;border-color:#0db98b;color:#06251d;min-width:170px;font-weight:700}.fgnew-btn.primary:hover{background:#22c99c}
-.fgnew-mode-tabs{display:flex;gap:10px}.fgnew-mode-tabs .active,.fgnew-btn.active{color:#51e3bb;border-color:#159679;background:#168e782b}
+.fgnew-mode-tabs{display:flex;flex-wrap:wrap;gap:6px}.fgnew-mode-tabs .active,.fgnew-btn.active{color:#51e3bb;border-color:#159679;background:#168e782b}
 .fgnew-intro{display:flex;justify-content:space-between;align-items:center;gap:18px;padding:18px 22px 10px;flex:none}.fgnew-intro p{margin:4px 0 0;font-size:12px;color:#a5b2c3}.fgnew-link{color:#55d7b5;font-size:12px;white-space:nowrap;text-decoration:none}
 .fgnew-batches{display:flex;gap:12px;padding:10px 22px;flex:none}.fgnew-batch{flex:1;min-width:0;overflow-wrap:anywhere;display:flex;flex-direction:column;align-items:flex-start;padding:12px 16px;text-align:left;border-radius:10px}.fgnew-batch strong{font-size:14px;white-space:normal;overflow-wrap:anywhere}.fgnew-batch span{font-size:11px;color:#a7b5c4}.fgnew-batch.active{background:#13483f7a;border-color:#269d82;color:#6df0c9}
 .fgnew-tools{display:flex;flex-wrap:wrap;gap:10px;padding:6px 22px;flex:none}.fgnew-tools .fgnew-btn{font-size:12px;padding:5px 10px;min-height:30px}.fgnew-message{min-height:32px;margin:8px 22px 5px;color:#9eafc0;font-size:12px;flex:none;overflow-wrap:anywhere}.fgnew-error{color:#ffb3a9}
+.fgnew-bulk-qty,.fgnew-bulk-qty label{display:flex;align-items:center;gap:6px}.fgnew-bulk-qty{margin:0;padding:0;min-width:0;border:0}.fgnew-bulk-qty label{font-size:12px;white-space:nowrap}
+.fgnew-bulk-qty input[type=number]{width:54px;height:30px;padding:3px 5px;color:#e9edf4;background:#172536;border:1px solid #526475;border-radius:6px}.fgnew-bulk-qty input:disabled{opacity:.45}
 .fgnew-grid{flex:1;min-height:0;overflow:auto;display:grid;grid-auto-rows:max-content;grid-template-columns:repeat(auto-fill,minmax(178px,1fr));gap:14px;padding:14px 22px 22px;align-content:start}
 .fgnew-card-tile{min-width:0;min-height:max-content;align-self:start;display:flex;flex-direction:column;border-radius:12px;overflow:hidden;background:#111923;border:1px solid #ffffff12}.fgnew-card-tile.selected{border-color:#0eca98}.fgnew-card-tile>.fgnew-card{flex:1;max-width:100%;width:100%}
 .fgnew-card.fgnew-btn{display:flex;flex-direction:column;justify-content:flex-start;gap:6px;min-height:305px;padding:12px 8px 13px;border-radius:12px;background:#111923;border:1px solid #ffffff12;overflow:hidden;opacity:1}.fgnew-card.fgnew-btn:disabled{opacity:.45}.fgnew-card.fgnew-btn.selected{border:2px solid #0eca98;background:#103b344f;padding:11px 7px 12px;box-shadow:0 0 0 2px #0eca9815}
@@ -1808,7 +2229,9 @@ function createFodderLatestCards(w, channel) {
   return Object.freeze({
     ready: () => { bridgeReady = true; bridgeError = ''; updateSummary(); },
     unavailable: e => { bridgeReady = false; bridgeError = String(e?.message || e || '核心结构不匹配'); updateSummary(); },
-    status: () => ({ version: VERSION, ready: bridgeReady, running: !!(starting || currentRun?.running), error: bridgeError, batches: squads.map(s => s.name), selected: selected.size, tabMatched: !!findGalleryTabRow(), entryVisible: !!(entry && isVisible(entry)) }),
+    galleryUnavailable: e => { galleryError = String(e?.message || e || '收藏馆核心结构不匹配'); updateSummary(); },
+    status: () => ({ version: VERSION, ready: bridgeReady, galleryReady: bridgeReady && !!w.__fodderGalleryBridge,
+      galleryError, running: !!(starting || currentRun?.running), error: bridgeError, batches: squads.map(s => s.name), selected: selected.size, tabMatched: !!findGalleryTabRow(), entryVisible: isVisible(entries.get('latest')) }),
     // Pure, read-only parsers for local regression tests. They never execute requests or purchase anything.
     parsers: Object.freeze({ parseSquads, parseTeam, parsePlayer, dateFrom, squadTitle, parseBatchMeta, mergeRosters, checkVariantIds })
   });
@@ -8152,8 +8575,11 @@ return module.exports;
         console.info('[Fodder 最新卡] 原购买接口已接入', extra.adapter);
       } catch (error) { latest.unavailable(error); }
       try { selected = patchFodderGalleryBridge(selected, fg5mParser).source; }
-      catch (error) { console.warn('[Fodder 自由选购]', error); }
+      catch (error) { latest.galleryUnavailable(error); console.warn('[Fodder 自由选购]', error); }
     } catch (error) { retry.unavailable(error); }
+    // Leave the original hub route available if the navigation structure changes again.
+    try { selected = patchFodderGalleryTab(selected, fg5mParser).source; }
+    catch (error) { console.debug('[Fodder 收藏馆]', error.message); }
     // Execute the selected core ONCE. Never re-evaluate it after a runtime error.
     (0, eval)(selected);
     if (patched) retry.ready();

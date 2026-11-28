@@ -14,46 +14,442 @@ for (const m of fsu.matchAll(/\b([A-Za-z_$][\w$]*)\.prototype\.([A-Za-z_$][\w$]*
 for (const m of fsu.matchAll(/\bnew ((?:UT|EA|FC)[\w$]+)\b/g)) prototypes[m[1]] ||= [];
 const listHTML = Array.from({ length: 5 }, (_, i) => `<a href="/27/totw/Batch${i}">EA FC 27 Batch ${i} Created: October ${16 - i}, 2026</a>`).join('');
 const teamHTML = slug => `<h1>EA FC 27 ${slug}</h1><table>${Array.from({ length: 30 }, (_, i) => `<tr><td>87</td><td><a href="/27/player/${i + 100}/player-${i}">Player ${i}</a></td></tr>`).join('')}</table>`;
-function publicBody(url) {
+function publicBody(url, refreshed = false) {
+    const u = new URL(url);
+    if (u.pathname.endsWith('/getFilteredPlayers') && u.searchParams.get('version') === 'gold') {
+        const pc = { 83: 650, 84: refreshed ? 1600 : 1000, 85: 3400, 86: 5500 };
+        const ps = { 83: 700, 84: 950, 85: 2100, 86: 5500 };
+        const scores = { 83: 410, 84: 830, 85: 2100, 86: 4100 };
+        const range = u.searchParams.get('rating');
+        const rating = Number(range.split('-')[0]);
+        const row = (rating, i) => ({ ID: rating * 100 + i + 10000, resource_id: rating * 100 + i,
+            common_name: `Gold ${rating}-${i}`, rating, raretype: 0, signature: false, itemScore: scores[rating],
+            pc_LCPrice: pc[rating] + 50 * i, ps_LCPrice: ps[rating] + 50 * i,
+            pc_MinPrice: 650, ps_MinPrice: 650, pc_MaxPrice: 10000, ps_MaxPrice: 10000 });
+        const data = range === '83-99' ? [row(86, 0), row(85, 0), row(84, 0), row(83, 0)]
+            : [{ ...row(rating, 15), raretype: 3, pc_LCPrice: 150, ps_LCPrice: 150 },
+                { ...row(rating, 16), signature: true, pc_LCPrice: 150, ps_LCPrice: 150 },
+                { ...row(rating, 17), pc_LCPrice: 0, ps_LCPrice: null },
+                ...Array.from({ length: rating === 86 ? 3 : 12 }, (_, i) => row(rating, i)), row(rating, 1)];
+        const rows = refreshed && range === '84-84' ? data.filter(c => c.resource_id !== 8401) : data;
+        return JSON.stringify({ errorcode: 200, data: rows });
+    }
     const highValueBody = highValue.publicBody(url);
     if (highValueBody !== undefined) return highValueBody;
-    const u = new URL(url);
     if (u.pathname === '/27/squads') return listHTML;
     if (u.pathname.includes('/27/totw/')) return teamHTML(u.pathname.split('/').at(-1));
-    if (u.pathname.includes('fetchPlayerInformationMinimal')) return JSON.stringify({ data: [{ ID: Number(u.searchParams.get('ID')),
-        Player_Resource: Number(u.searchParams.get('ID')) + 1000, pc_LCPrice: 1000, pc_MinPrice: 150, pc_MaxPrice: 10000 }] });
+    if (u.pathname.includes('fetchPlayerInformationMinimal')) {
+        const id = Number(u.searchParams.get('ID'));
+        return JSON.stringify({ data: [{ ID: id, Player_Resource: id === 18401 ? 8401 : id + 1000,
+            pc_LCPrice: id === 18401 ? 2000 : 1000, pc_MinPrice: 150, pc_MaxPrice: 10000 }] });
+    }
     return '{}';
+}
+async function checkFodderRanking(page, changePrices) {
+    const before = await page.evaluate(() => {
+        const search = services.Item.searchConceptItems;
+        services.Item.searchConceptItems = criteria => {
+            const obs = search(criteria), observe = obs.observe;
+            obs.observe = (owner, cb) => observe.call(obs, owner, (event, result) => {
+                for (const item of result.response.items) {
+                    if (item.definitionId >= 8300 && item.definitionId < 8700)
+                        item.rating = item.definitionId === 8409 ? 85 : Math.floor(item.definitionId / 100);
+                }
+                cb(event, result);
+            });
+            return obs;
+        };
+        return { runs: __mockRuns.length, risk: __riskCalls };
+    });
+    const picker = page.getByRole('dialog', { name: '献祭卡', exact: true });
+    const cards = picker.locator('[data-fgnew-card]');
+    const card = id => picker.locator(`[data-fgnew-card="${id}"]`);
+    const quantity = id => card(id).locator('..').locator('input');
+    const bulkQuantity = picker.getByRole('spinbutton', { name: '每张已选卡的数量' });
+    const applyBulk = picker.getByRole('button', { name: '应用到已选', exact: true });
+    const summary = picker.locator('.fgnew-count');
+    const tabs = picker.getByRole('tab');
+    await page.locator('#fgnew-fodder-tab').click();
+    await card(8400).waitFor();
+    assert.match(await summary.innerText(), /已选 1 种.*合计 1 张/, 'the outstanding Gallery copy is also visible in Fodder');
+    await picker.getByRole('button', { name: '清空选择', exact: true }).click();
+    assert.deepEqual(await tabs.locator('strong').allTextContents(), ['84 分 · 120.48 金币/百点', '86 分 · 134.15 金币/百点', '83 分 · 158.54 金币/百点']);
+    assert.match(await tabs.nth(0).innerText(), /统一参考价 1,000 金币/);
+    assert.equal(await cards.locator('.fgnew-card-price').count(), 0);
+    assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(n => Number(n.dataset.fgnewCard))), Array.from({ length: 10 }, (_, i) => 8400 + i));
+    assert.equal(await card(8409).isDisabled(), true);
+    assert.equal(await applyBulk.isDisabled(), true);
+    await card(8400).click();
+    const qty = quantity(8400);
+    await qty.fill('2'); await qty.press('Tab');
+    await bulkQuantity.fill('21'); await applyBulk.click();
+    assert.equal(await qty.inputValue(), '2');
+    for (let id = 8401; id <= 8405; id++) await card(id).click();
+    await bulkQuantity.fill('20'); await applyBulk.click();
+    assert.match(await summary.innerText(), /合计 7 张/);
+    assert.match(await picker.locator('.fgnew-message.fgnew-error:not(.fgnew-bridge-status)').innerText(), /每种16张/);
+    await card(8405).click();
+    await applyBulk.click();
+    assert.match(await summary.innerText(), /合计 100 张 · 参考总价 100,000/);
+    for (let id = 8402; id <= 8404; id++) await card(id).click();
+    await tabs.nth(1).click();
+    assert.equal(await cards.count(), 3, 'show the available count when a rating has fewer than ten');
+    await card(8600).click();
+    await bulkQuantity.fill('2'); await bulkQuantity.press('Enter');
+    assert.equal(await quantity(8601).inputValue(), '1', 'bulk quantity only changes selected cards');
+    assert.match(await summary.innerText(), /合计 6 张 · 参考总价 15,000/);
+    changePrices();
+    await picker.getByRole('button', { name: '刷新榜单 / 价格', exact: true }).click();
+    await picker.getByRole('tab', { name: /85 分/ }).waitFor();
+    assert.deepEqual(await tabs.locator('strong').allTextContents(), ['86 分 · 134.15 金币/百点', '83 分 · 158.54 金币/百点', '85 分 · 161.90 金币/百点']);
+    await picker.locator('.fgnew-review').click();
+    assert.equal(await qty.inputValue(), '2');
+    assert.equal(await quantity(8600).inputValue(), '2');
+    assert.equal(await quantity(8401).inputValue(), '2', 'keep a selection absent from the refreshed bulk price page');
+    await quantity(8600).fill('1'); await quantity(8600).press('Tab');
+    await quantity(8401).fill('1'); await quantity(8401).press('Tab');
+    for (const id of [8400, 8401]) assert.match(await card(id).innerText(), /84 分档 · 1,600 金币/);
+    assert.match(await summary.innerText(), /3 种 · 合计 4 张 · 参考总价 10,300/);
+    assert.equal(await page.evaluate(() => __mockRuns.length), before.runs);
+    await picker.locator('.fgnew-purchase').click();
+    const buy = page.locator('#fgnew-buy-overlay');
+    assert.deepEqual(await buy.locator('.fgnew-row-range').allTextContents(), ['960 – 1,440', '960 – 1,440', '3,300 – 4,950']);
+    await buy.getByRole('button', { name: '开始购买', exact: true }).click();
+    await page.waitForFunction(runs => __mockRuns.length === runs + 1 && document.querySelector('.fgnew-phase')?.textContent.includes('等待'), before.runs);
+    await page.clock.fastForward(300000);
+    await page.waitForFunction(() => !__fodderLatestCards.status().running);
+    const outcome = await page.evaluate(({ runs }) => ({ risk: __riskCalls, rounds: __mockRuns.slice(runs).map(r => ({
+        targets: r.targets.map(t => [t.resourceId, t.price]), prefs: r.prefs, leaveUnassigned: r.options.leaveUnassigned
+    })) }), before);
+    assert.equal(outcome.risk, before.risk + 1);
+    assert.deepEqual(outcome.rounds.map(r => r.targets), [[[8400, 1600], [8401, 1600], [8600, 5500]], [[8400, 1600]]]);
+    for (const round of outcome.rounds) {
+        assert.deepEqual(round.prefs, { minPct: 60, maxPct: 90, tries: 2 });
+        assert.equal(round.leaveUnassigned, true);
+    }
+    await buy.getByRole('button', { name: '返回选卡', exact: true }).click();
+    await picker.locator('.fgnew-review').click();
+    await card(8601).click();
+    await page.evaluate(() => { services.User.getUser().getSelectedPersona().isPlaystation = true; });
+    await picker.getByRole('button', { name: '刷新榜单 / 价格', exact: true }).click();
+    await card(8500).waitFor();
+    assert.match(await tabs.nth(0).innerText(), /统一参考价 2,100 金币/);
+    assert.match(await picker.locator('.fgnew-count').innerText(), /已选 0 种/);
+    await page.setViewportSize({ width: 390, height: 844 });
+    const gridFits = await picker.locator('.fgnew-grid').evaluate(grid => grid.clientHeight > 0 && grid.scrollWidth <= grid.clientWidth + 1);
+    assert.ok(gridFits);
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await picker.getByRole('button', { name: '关闭', exact: true }).click();
+    await page.evaluate(() => { services.User.getUser().getSelectedPersona().isPlaystation = false; });
+    console.log('PASS fodder ranking, shared rating prices, cross-rating bulk quantities, atomic limits, refresh, confirmation and retry');
+}
+async function checkSharedBuying(page) {
+    const before = await page.evaluate(() => {
+        // Two exact versions appear in both sources, with different reference prices.
+        const team = __fodder.gallery.sets.get('clubs:team-a');
+        for (const id of [8600, 8601]) team.cards.push({ id, name: 'Shared ' + id, rating: 86 });
+        return { runs: __mockRuns.length, risk: __riskCalls };
+    });
+    const picker = page.locator('#fgnew-picker-overlay');
+    const tab = name => picker.locator('.fgnew-mode-tabs').getByRole('button', { name, exact: true }).click();
+    const card = id => picker.locator('[data-fgnew-card="' + id + '"]');
+    const summary = picker.locator('.fgnew-count');
+    const buy = page.locator('#fgnew-buy-overlay');
+    await page.locator('#fgnew-fodder-tab').click();
+    await card(8600).click();
+    await card(8600).locator('..').getByRole('spinbutton').fill('2');
+    await card(8600).locator('..').getByRole('spinbutton').press('Tab');
+    await tab('自由选购');
+    await card(9101).click();
+    await card(8601).click();
+    assert.equal(await card(8600).getAttribute('aria-pressed'), 'true');
+    assert.match(await summary.innerText(), /3 种.*4 张.*13,000/);
+    await tab('最新卡');
+    assert.match(await summary.innerText(), /3 种.*4 张.*13,000/);
+    await tab('献祭卡');
+    await picker.getByRole('tab', { name: /86 分/ }).click();
+    assert.equal(await card(8601).getAttribute('aria-pressed'), 'true');
+    await picker.locator('.fgnew-select-visible').click();
+    await card(8602).click();
+    assert.match(await summary.innerText(), /3 种.*4 张.*13,000/, 'select all preserves the original source price');
+    for (const [mode, refresh] of [['自由选购', '刷新球队 / 价格'], ['献祭卡', '刷新榜单 / 价格']]) {
+        await tab(mode);
+        await page.waitForFunction(() => !document.querySelector('.fgnew-purchase').disabled);
+        await page.clock.fastForward(300001);
+        await picker.locator('.fgnew-purchase').click();
+        assert.equal(await buy.count(), 0, 'expired prices require refresh');
+        await picker.getByRole('button', { name: refresh, exact: true }).click();
+        await page.waitForFunction(() => !document.querySelector('.fgnew-purchase').disabled);
+        await picker.locator('.fgnew-review').click();
+        assert.equal(await picker.locator('[data-fgnew-card]').count(), 3);
+        assert.match(await card(8600).innerText(), /86 分档 · 5,500 金币/);
+        assert.match(await card(8601).innerText(), /收藏馆准确版本[\s\S]*1,000 金币/);
+        await picker.locator('.fgnew-purchase').click();
+        assert.equal(await buy.locator('.fgnew-buy-row').count(), 3);
+        if (mode === '自由选购') await buy.getByRole('button', { name: '关闭', exact: true }).click();
+    }
+    assert.equal(await page.evaluate(() => __mockRuns.length), before.runs);
+    await buy.getByRole('button', { name: '开始购买', exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('.fgnew-phase')?.textContent.includes('等待'));
+    await page.clock.fastForward(300000);
+    await page.waitForFunction(() => !__fodderLatestCards.status().running);
+    const result = await page.evaluate(n => ({ risk: __riskCalls,
+        orders: __mockRuns.slice(n).map(run => run.targets.map(t => [t.resourceId, t.price])) }), before.runs);
+    assert.equal(result.risk, before.risk + 1);
+    assert.deepEqual(result.orders, [[[8600, 5500], [9101, 1000], [8601, 1000]], [[8600, 5500]]]);
+    await buy.getByRole('button', { name: '返回选卡', exact: true }).click();
+    await tab('自由选购');
+    assert.match(await summary.innerText(), /已选 0 种/);
+    await picker.getByRole('button', { name: '关闭', exact: true }).click();
+    console.log('PASS shared Gallery/Fodder selection, overlapping versions, both price refreshes and one mixed purchase');
+}
+async function checkLatestGalleryList(page) {
+    // Synthetic catalogue IDs: the last two rows are distinct versions of the same player.
+    const names = ['Alessandro Nesta', 'Bruno Miguel Borges Fernandes', 'Warren Zaïre-Emery', 'Micky van de Ven', 'Micky van de Ven'];
+    const roster = (indices, holo) => '<h1>EA FC 27 Batch0</h1>' +
+        (holo ? '' : '<a href="/27/totw/Batch0?holo=true">Holo</a>') +
+        '<table>' + indices.map(i => `<tr><td>87</td><td><a href="/27/player/${100 + i}/test">${names[i]}</a></td></tr>`).join('') + '</table>';
+    await page.route('**/public?**', route => {
+        const url = new URL(new URL(route.request().url()).searchParams.get('url'));
+        if (url.pathname !== '/27/totw/Batch0') return route.fallback();
+        const holo = url.searchParams.has('holo');
+        return route.fulfill({ contentType: 'text/plain', body: roster(holo ? [4] : [0, 1, 2, 3], holo) });
+    });
+    await page.goto(eaURL);
+    await bootScripts(page);
+    await page.evaluate(() => {
+        __fodder.gallery.index.push({ slug: 'ligue1', name: '法甲', sets: [{ slug: 'psg', name: '巴黎圣日耳曼' }] });
+        __fodder.gallery.sets.set('ligue1:psg', { cards: [{ id: 9300, name: 'Nuno Mendes', rating: 85 }] });
+    });
+    await page.locator('#fgnew-latest-tab').click();
+    const picker = page.locator('#fgnew-picker-overlay');
+    const tab = name => picker.locator('.fgnew-mode-tabs').getByRole('button', { name, exact: true }).click();
+    for (const [i, name] of names.entries()) {
+        const version = i === 4 ? '签名／全息版' : '普通版';
+        await picker.getByRole('button', { name: new RegExp(name + ' · ' + version) }).click();
+    }
+    await tab('自由选购');
+    await picker.getByLabel('分类', { exact: true }).selectOption('ligue1');
+    await picker.getByRole('button', { name: /Nuno Mendes · 收藏馆准确版本/ }).click();
+    const buy = page.locator('#fgnew-buy-overlay');
+    for (const [source, refresh] of [['自由选购', '刷新球队 / 价格'], ['最新卡', '刷新批次 / 价格']]) {
+        if (source === '最新卡') await tab(source);
+        await picker.getByRole('button', { name: refresh, exact: true }).click();
+        await picker.locator('.fgnew-purchase').click();
+        assert.deepEqual(await buy.locator('.fgnew-buy-name').allTextContents(), [...names, 'Nuno Mendes']);
+        assert.deepEqual(await buy.locator('.fgnew-buy-row').evaluateAll(nodes => nodes.map(n => n.dataset.resourceId)),
+            ['1100', '1101', '1102', '1103', '1104', '9300']);
+        assert.deepEqual(await buy.locator('.fgnew-buy-variant').allTextContents(),
+            ['普通版', '普通版', '普通版', '普通版', '签名／全息版', '收藏馆准确版本']);
+        await buy.getByRole('button', { name: '关闭', exact: true }).click();
+    }
+    assert.equal(await page.evaluate(() => window.__mockRuns?.length || 0), 0);
+    await picker.getByRole('button', { name: '关闭', exact: true }).click();
+    await page.unroute('**/public?**');
+    console.log('PASS five latest versions including normal/Holo van de Ven plus PSG Mendes in one six-row purchase preview');
+}
+async function bootScripts(page) {
+    await page.addScriptTag({ path: require.resolve('lodash/lodash.js') });
+    await page.evaluate(installEaMocks, prototypes);
+    await page.evaluate(() => {
+        window.GM_xmlhttpRequest = options => {
+            fetch('/public?url=' + encodeURIComponent(options.url)).then(r => r.text()).then(text =>
+                options.onload?.({ status: 200, responseText: text, finalUrl: options.url })).catch(error => options.onerror?.(error));
+            return { abort() {} };
+        };
+    });
+    await page.addScriptTag({ content: fsu });
+    assert.equal(await page.evaluate(() => !!window.events?.smartSbcFill), true);
+    await page.addScriptTag({ content: oao });
+    await page.addScriptTag({ content: fodder });
+    await page.waitForFunction(() => window.__fodderLatestCards?.status().ready, null, { timeout: 10000 });
+}
+async function checkGallerySidebar(browser) {
+    const page = await browser.newPage();
+    try {
+        const fixture = read('test/fixtures/fodder-core.js');
+        const core = fixture.slice(0, fixture.lastIndexOf('    const nav =')) + `
+        function label(key) { return key === 'gallery.title' ? '图鉴' : key; }
+        const hubId = 'fodder-gg-nav-tab', galleryId = 'fodder-gg-gallery-screen';
+        function nativeScreen(config) {
+            function open() {
+                if (document.getElementById(config.screenId)) return;
+                document.querySelector('#fodder-gg-hub')?.remove();
+                const screen = document.createElement('section'); screen.id = config.screenId;
+                config.renderBody(screen); document.body.append(screen);
+            }
+            return { open, syncChrome() {}, mountTab() {
+                if (config.parentTabId || document.getElementById(config.tabId)) return;
+                const tab = document.createElement('button'); tab.id = config.tabId;
+                tab.className = 'ut-tab-bar-item'; tab.innerHTML = config.tabHtml();
+                tab.onclick = open; document.querySelector('.ut-tab-bar').append(tab);
+            } };
+        }
+        const gallery = nativeScreen({ ns:'gallery', parentTabId:hubId, screenId:galleryId,
+            label:() => label('gallery.title'), renderBody:screen => {
+                const row = document.createElement('nav');
+                for (const name of ['全部套装', '获取代币', '提升分数']) {
+                    const tab = document.createElement('button'); tab.textContent = name; row.append(tab);
+                }
+                screen.append(row);
+            } });
+        function syncGallery() { gallery.syncChrome(); }
+        const feature = { id:'gallery', ids:['fodder-gg-gallery-screen'], mount:() => { syncGallery(); } };
+        const cleanup = { backendUi:['fodder-gg-nav-tab', 'fodder-gg-gallery-screen'] };
+        window.__mockCleanup = () => cleanup.backendUi.forEach(id => document.getElementById(id)?.remove());
+        window.__mockDisableGallery = () => feature.ids.forEach(id => document.getElementById(id)?.remove());
+        window.__mockRenderSidebar = () => {
+            document.querySelector('.ut-tab-bar')?.remove();
+            const nav = document.createElement('nav'); nav.className = 'ut-tab-bar';
+            const hub = document.createElement('button'); hub.id = hubId; hub.textContent = 'Fodder GG';
+            hub.onclick = () => {
+                const tile = document.createElement('button'); tile.id = 'fodder-gg-hub'; tile.textContent = '图鉴';
+                tile.onclick = gallery.open; document.body.append(tile);
+            };
+            nav.append(hub); document.body.prepend(nav); feature.mount(); feature.mount();
+        };
+        window.__mockRenderSidebar();
+        })();`;
+        let nativeCore = core;
+        await page.route('**/*', route => {
+            const url = new URL(route.request().url());
+            if (url.href === eaURL) return route.fulfill({ contentType: 'text/html', body: '<!doctype html><body></body>' });
+            if (url.pathname === '/client.core.js') return route.fulfill({ contentType: 'application/javascript', body: nativeCore,
+                headers: { 'access-control-allow-origin': '*' } });
+            return route.fulfill({ contentType: 'application/json', body: '{}' });
+        });
+        const sidebar = page.locator('.ut-tab-bar > #fodder-gg-gallery-tab');
+        const gallery = page.locator('#fodder-gg-gallery-screen');
+        await page.goto(eaURL);
+        await bootScripts(page);
+        assert.equal(await sidebar.count(), 1, 'the hub-only core needs a direct Gallery entry');
+        assert.equal(await gallery.count(), 0, 'mounting must not open Gallery');
+        await page.evaluate(() => __mockRenderSidebar());
+        assert.equal(await sidebar.count(), 1, 'EA sidebar rebuild restores a single entry');
+        await sidebar.click();
+        await gallery.getByRole('button', { name: '自由选购' }).waitFor();
+        await gallery.getByRole('button', { name: '最新卡' }).waitFor();
+        await gallery.getByRole('button', { name: '自由选购' }).click();
+        await page.locator('.fgnew-gallery-label select').first().waitFor();
+        await page.evaluate(() => __mockDisableGallery());
+        assert.equal(await sidebar.count(), 0);
+        assert.equal(await gallery.count(), 0);
+        await page.evaluate(() => __mockRenderSidebar());
+        await page.evaluate(() => __mockCleanup());
+        assert.equal(await sidebar.count(), 0);
+        assert.equal(await page.evaluate(() => (window.__mockRuns?.length || 0) + __eaCalls.buys + __eaCalls.saves + __eaCalls.submits), 0);
+
+        const registered = core.replace('function nativeScreen(config)', 'const routes = new Map(); function register(ns, api) { routes.set(ns, api); } function nativeScreen(config)')
+            .replace('return { open, syncChrome()', 'function close() {} function isOpen() {} return register(config.ns, { open, close, isOpen }), { open, close, isOpen, syncChrome()');
+        nativeCore = registered;
+        await page.goto(eaURL);
+        await bootScripts(page);
+        await sidebar.click();
+        await gallery.getByRole('button', { name: '自由选购' }).waitFor();
+        nativeCore = registered.replace('register(config.ns, { open, close, isOpen })', 'register(config.ns, { open: close, close, isOpen })');
+        await page.goto(eaURL);
+        await bootScripts(page);
+        assert.equal(await sidebar.count(), 0, 'a mismatched registered route must preserve native navigation');
+        nativeCore = core.replace('syncChrome() {}, mountTab()', 'syncChrome() {}, changedTab()');
+        await page.goto(eaURL);
+        await bootScripts(page);
+        assert.equal(await sidebar.count(), 0, 'an unknown cleanup structure must leave native navigation alone');
+        await page.locator('#fodder-gg-nav-tab').click();
+        await page.locator('#fodder-gg-hub').click();
+        await gallery.getByRole('button', { name: '自由选购' }).waitFor();
+        assert.equal(await page.evaluate(() => __mockCoreLoads), 1);
+        console.log('PASS Gallery sidebar shortcut, native Gallery entry, sidebar remount and safe fallback');
+    } finally { await page.close(); }
+}
+async function checkScoreRanking(page) {
+    const panel = page.locator('.fgnew-score-ranking');
+    const rows = panel.locator('tbody tr');
+    const ids = () => rows.evaluateAll(list => list.map(row => Number(row.dataset.resourceId)));
+    const mount = () => page.evaluate(() => {
+        const screen = document.createElement('section'); screen.id = 'fodder-gg-gallery-screen';
+        screen.innerHTML = '<div class="fdk-gl-flat"><div class="fdk-lv-cards"></div><form class="fdk-lv-add"></form><p>第 1/21 次购买</p></div>';
+        document.body.append(screen);
+        const gallery = __fodder.gallery;
+        gallery.topTab = 'pts'; gallery.goal = 15; gallery.selected = [991];
+        gallery.bought = [106]; gallery.cardInfo = new Map([
+            [101, { name: 'Same Player', rating: 89, rare: 7 }], [102, { name: 'Same Player', rating: 90, rare: 8 }]
+        ]);
+        __fodder.config = { rarities: { 7: 'Base', 8: 'Promo' } };
+        __fodder.personaHash = 'test-hash'; __fodder.personaHashFor = String(services.User.getUser().getSelectedPersona().id);
+        gallery.opp = { base: 'test-hash|f|pc', owned: [{ id: 105 }], data: { upgrades: [
+            [101,10000,6000], [102,25000,20000], [103,9950,50000], [104,20000,12000],
+            [105,10000,50000], [106,10000,50000], [107,18000,0], [108,0,1000], [102,25000,20000]
+        ].map(([id,price,gain]) => ({ id, price, gain })) } };
+    });
+    await mount();
+    await panel.locator('summary').click();
+    await rows.first().waitFor();
+    assert.deepEqual(await ids(), [102, 101, 104], 'rank all single-card upgrades by value independently of an active plan');
+    assert.match(await rows.first().innerText(), /Promo.*ID 102/s);
+    assert.equal(await rows.first().locator('td').last().innerText(), '8,000');
+    await panel.locator('input').fill('20000');
+    assert.deepEqual(await ids(), [102, 104]);
+    await panel.locator('input').fill('30000');
+    assert.match(await panel.innerText(), /没有达到最低卡价/);
+    await panel.locator('input').fill('10000');
+    await page.evaluate(() => { __fodder.gallery.opp.base = 'test-hash|f|console'; });
+    await panel.getByText(/当前账号或平台/).waitFor();
+    assert.equal(await rows.count(), 0);
+    await page.evaluate(() => { __fodder.gallery.opp.base = 'test-hash|f|pc'; __fodder.gallery.opp.data.upgrades = [{ id: 104, price: 12000, gain: 3000 }]; });
+    await rows.first().waitFor();
+    assert.deepEqual(await ids(), [104]);
+    await page.evaluate(() => { __fodder.personaHashFor = 'different-persona'; });
+    await panel.getByText(/当前账号或平台/).waitFor();
+    assert.deepEqual(await page.evaluate(() => [__fodder.gallery.goal, __fodder.gallery.selected, __eaCalls.buys, (window.__mockRuns || []).length]),
+        [15, [991], 0, 0]);
+    await page.evaluate(() => { __fodder.gallery.topTab = 'tok'; });
+    await panel.waitFor({ state: 'detached' });
+    await page.evaluate(() => { document.getElementById('fodder-gg-gallery-screen').remove(); __fodder.gallery.selected = []; });
+    console.log('PASS Gallery single-card ranking, inclusive price floor, score efficiency, card versions, account/platform isolation and manual purchase only');
 }
 async function main() {
     const browser = await chromium.launch({ headless: true, ...(process.env.FC27_CHROMIUM_PATH ? { executablePath: process.env.FC27_CHROMIUM_PATH } : {}) });
     try {
+        await checkGallerySidebar(browser);
         const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+        let goldRefreshed = false;
         const errors = []; page.on('pageerror', error => errors.push(error.stack || error.message));
         await page.route('**/*', route => {
             const u = new URL(route.request().url());
             if (u.href === eaURL) return route.fulfill({ contentType: 'text/html', body: '<!doctype html><html><head></head><body><h1>FC27 offline test</h1></body></html>' });
             if (u.pathname === '/client.core.js') return route.fulfill({ contentType: 'application/javascript', body: read('test/fixtures/fodder-core.js'), headers: { 'access-control-allow-origin': '*' } });
-            if (u.pathname === '/public') return route.fulfill({ contentType: 'text/plain', body: publicBody(u.searchParams.get('url')) });
+            if (u.pathname === '/public') return route.fulfill({ contentType: 'text/plain', body: publicBody(u.searchParams.get('url'), goldRefreshed) });
             return route.fulfill({ contentType: 'application/json', body: '{}', headers: { 'access-control-allow-origin': '*' } });
         });
         await page.goto(eaURL);
-        await page.addScriptTag({ path: require.resolve('lodash/lodash.js') });
-        await page.evaluate(installEaMocks, prototypes);
-        await page.evaluate(() => {
-            window.GM_xmlhttpRequest = options => {
-                fetch('/public?url=' + encodeURIComponent(options.url)).then(r => r.text()).then(text =>
-                    options.onload?.({ status: 200, responseText: text, finalUrl: options.url })).catch(error => options.onerror?.(error));
-                return { abort() {} };
-            };
-        });
-        await page.addScriptTag({ content: fsu });
-        assert.equal(await page.evaluate(() => !!window.events?.smartSbcFill), true, errors.join('\n'));
-        await page.addScriptTag({ content: oao });
-        await page.addScriptTag({ content: fodder });
-        await page.waitForFunction(() => window.__fodderLatestCards?.status().ready, { timeout: 10000 });
+        await bootScripts(page);
+        assert.equal(await page.evaluate(() => __fodderLatestCards.status().galleryReady), true);
         assert.deepEqual(errors, []);
         assert.equal(await page.evaluate(() => window.__eaCalls.buys + window.__eaCalls.saves + window.__eaCalls.submits), 0);
         console.log('PASS full FSU + OAO + Fodder startup; no automatic saves, purchases or submits');
+        await checkScoreRanking(page);
+        const academy = await page.evaluate(() => {
+            const view = new UTAcademyHubView();
+            const slot = { id: 1, name: 'Paid evolution', status: AcademySlotState.NOT_STARTED, coins: 500, points: 50 };
+            const label = (slot, currencies) => view.generateSlot(slot, currencies).getRootElement().textContent;
+            const labels = [
+                label(slot, { coinsEnabled: true, pointsEnabled: false }),
+                label(slot, { coinsEnabled: false, pointsEnabled: true }),
+                label(slot, { coinsEnabled: false, pointsEnabled: false }),
+                label({ ...slot, coins: 0, points: 0, name: 'Free evolution' })
+            ];
+            const controller = new UTAcademyHubViewController();
+            let unobserved = 0;
+            const request = { unobserve(owner) { if (owner === controller) unobserved++; } };
+            const failed = { success: false, status: 503 };
+            const loaded = { success: true, data: { slots: [{ id: 2, endTime: 30 }, { id: 3, endTime: 10 }] } };
+            const errorHandled = controller.onRequestHubDataComplete(request, failed) === failed;
+            controller.onRequestHubDataComplete(request, loaded);
+            return { labels, errorHandled, unobserved, order: loaded.data.slots.map(s => s.id) };
+        });
+        assert.deepEqual(academy, { labels: ['Paid evolution 500 coins', 'Paid evolution 50 points',
+            'Paid evolution', 'Free evolution'], errorHandled: true, unobserved: 2, order: [3, 2] });
+        console.log('PASS Evolutions currency options, free tiles, slot ordering and native failure handling');
         await page.waitForFunction(() => __fodderLatestCards.status().entryVisible);
         // The live core now exposes three Gallery tabs; Complete Sets is no longer a top tab.
         await page.evaluate(() => {
@@ -323,6 +719,7 @@ async function main() {
         assert.equal(blocked, true);
         console.log('PASS smart SBC blocks the shared Fodder purchase factory; duplicate FSU does not install hooks twice');
         await page.getByRole('button', { name: '返回选卡', exact: true }).click();
+        await page.getByRole('button', { name: '清空选择', exact: true }).click();
         await page.getByRole('button', { name: '收藏馆', exact: true }).click();
         await page.evaluate(() => {
             window.__mockOutcome = 'bad';
@@ -348,8 +745,31 @@ async function main() {
         assert.equal(await page.evaluate(() => __fodder.gallery.run.bought), 1);
         console.log('PASS original Gallery checkbox: missed cards wait a full 5 minutes, then bought cards leave the retry list');
         await galleryBuying.run(page);
+        await checkFodderRanking(page, () => { goldRefreshed = true; });
+        await checkSharedBuying(page);
+        await checkLatestGalleryList(page);
         await page.screenshot({ path: path.join(root, '.gstack/three-script-browser.png') });
         assert.deepEqual(errors, []);
+        // An unknown Gallery structure must leave the other native adapters usable and
+        // report a permanent failure instead of displaying a misleading loading message.
+        await page.route('**/client.core.js', route => route.fulfill({ contentType: 'application/javascript',
+            body: read('test/fixtures/fodder-core.js').replace('gallery: no prices', 'gallery quote anchor changed'),
+            headers: { 'access-control-allow-origin': '*' } }));
+        await page.goto(eaURL);
+        await bootScripts(page);
+        assert.deepEqual(await page.evaluate(() => ({ latest: __fodderLatestCards.status().ready,
+            gallery: __fodderLatestCards.status().galleryReady, runs: window.__mockRuns?.length || 0, coreLoads: __mockCoreLoads })),
+            { latest: true, gallery: false, runs: 0, coreLoads: 1 });
+        await page.locator('#fgnew-gallery-tab').click();
+        assert.match(await page.locator('.fgnew-bridge-status').innerText(), /自由选购接入失败.*名单接口未唯一匹配/);
+        assert.doesNotMatch(await page.locator('.fgnew-bridge-status').innerText(), /正在连接/);
+        assert.equal(await page.locator('.fgnew-purchase').isDisabled(), true);
+        await page.locator('.fgnew-mode-tabs').getByRole('button', { name: '最新卡', exact: true }).click();
+        await page.waitForFunction(() => document.querySelectorAll('.fgnew-card:not(:disabled)').length === 30);
+        assert.equal(await page.locator('.fgnew-bridge-status').isHidden(), true);
+        assert.equal(await page.evaluate(() => (window.__mockRuns?.length || 0) + __eaCalls.buys + __eaCalls.saves + __eaCalls.submits), 0);
+        assert.deepEqual(errors, []);
+        console.log('PASS changed Gallery anchors fail closed with a concrete error, preserve latest cards and evaluate the core once without automatic tasks');
     } finally { await browser.close(); }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });
