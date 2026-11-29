@@ -204,18 +204,36 @@ async function checkSharedBuying(page) {
     console.log('PASS shared Gallery/Fodder selection, overlapping versions, both price refreshes and one mixed purchase');
 }
 async function checkLatestGalleryList(page) {
+    // Same-day releases keep FUTBIN's order. Some squad paths contain encoded spaces.
+    const promos = [
+        ['ThunderstruckIcons2', 'Thunderstruck Icons 2', '27.11.26'],
+        ['Thunderstruck%20Team%202', 'Thunderstruck Team 2', '27.11.26'],
+        ['TOTW11', 'Team Of The Week 11', '25.11.26'],
+        ['FC%20Pro%20Team%201', 'FC Pro Team 1', '23.11.26'],
+        ['ThunderstruckIcons', 'Thunderstruck Icons', '20.11.26']
+    ];
+    const catalogue = promos.map(([slug, name, date]) => `<a href="/27/totw/${slug}">${name} <span>${date}</span></a>`).join('');
+    const titles = promos.slice(0, 3).map(([, name]) => 'EA FC 27 ' + name);
     // Synthetic catalogue IDs: the last two rows are distinct versions of the same player.
     const names = ['Alessandro Nesta', 'Bruno Miguel Borges Fernandes', 'Warren Zaïre-Emery', 'Micky van de Ven', 'Micky van de Ven'];
-    const roster = (indices, holo) => '<h1>EA FC 27 Batch0</h1>' +
-        (holo ? '' : '<a href="/27/totw/Batch0?holo=true">Holo</a>') +
+    const roster = (indices, holo) => '<h1>EA FC 27 Thunderstruck Team 2</h1>' +
+        (holo ? '' : '<a href="/27/totw/Thunderstruck%20Team%202?holo=true">Holo</a>') +
         '<table>' + indices.map(i => `<tr><td>87</td><td><a href="/27/player/${100 + i}/test">${names[i]}</a></td></tr>`).join('') + '</table>';
     await page.route('**/public?**', route => {
         const url = new URL(new URL(route.request().url()).searchParams.get('url'));
-        if (url.pathname !== '/27/totw/Batch0') return route.fallback();
+        if (url.pathname === '/27/squads') return route.fulfill({ body: catalogue });
+        if (url.pathname === '/27/totw/ThunderstruckIcons2') return route.fulfill({ body: teamHTML(promos[0][1]) });
+        if (url.pathname !== '/27/totw/Thunderstruck%20Team%202') return route.fallback();
         const holo = url.searchParams.has('holo');
         return route.fulfill({ contentType: 'text/plain', body: roster(holo ? [4] : [0, 1, 2, 3], holo) });
     });
     await page.goto(eaURL);
+    await page.evaluate(() => {
+        localStorage.removeItem('fg-latest-public-catalogue-v3-27');
+        localStorage.setItem('fg-latest-public-catalogue-v2-27', JSON.stringify({
+            at: Date.now(), squads: [{ slug: 'Old', name: 'EA FC 27 Old' }]
+        }));
+    });
     await bootScripts(page);
     await page.evaluate(() => {
         __fodder.gallery.index.push({ slug: 'ligue1', name: '法甲', sets: [{ slug: 'psg', name: '巴黎圣日耳曼' }] });
@@ -223,6 +241,8 @@ async function checkLatestGalleryList(page) {
     });
     await page.locator('#fgnew-latest-tab').click();
     const picker = page.locator('#fgnew-picker-overlay');
+    await picker.getByRole('tab', { name: /Thunderstruck Team 2/ }).click();
+    assert.deepEqual(await picker.getByRole('tab').locator('strong').allTextContents(), titles);
     const tab = name => picker.locator('.fgnew-mode-tabs').getByRole('button', { name, exact: true }).click();
     for (const [i, name] of names.entries()) {
         const version = i === 4 ? '签名／全息版' : '普通版';
@@ -245,6 +265,9 @@ async function checkLatestGalleryList(page) {
     }
     assert.equal(await page.evaluate(() => window.__mockRuns?.length || 0), 0);
     await picker.getByRole('button', { name: '关闭', exact: true }).click();
+    await page.reload();
+    await bootScripts(page);
+    assert.deepEqual(await page.evaluate(() => __fodderLatestCards.status().batches), titles, 'restore the encoded squad from the current catalogue cache');
     await page.unroute('**/public?**');
     console.log('PASS five latest versions including normal/Holo van de Ven plus PSG Mendes in one six-row purchase preview');
 }
@@ -407,9 +430,79 @@ async function checkScoreRanking(page) {
     await page.evaluate(() => { document.getElementById('fodder-gg-gallery-screen').remove(); __fodder.gallery.selected = []; });
     console.log('PASS Gallery single-card ranking, inclusive price floor, score efficiency, card versions, account/platform isolation and manual purchase only');
 }
+async function checkNativeScoreRanking(browser, core) {
+    // Keep the hosted Gallery view and pagination. Replace startup and external reads for the fixture.
+    const startup = 'WO(),mJ(),X$(),$q(),xj(),eF(),qU(),AR(),iJ(),VF(),yL(Hp),vJ(),tq()';
+    assert.equal(core.split(startup).length, 2);
+    const offline = core.replace(startup, `mJ();
+        window.__fodder = {personaHash:'test',personaHashFor:String(services.User.getUser().getSelectedPersona().id)};
+        Cp=()=>{}; WA=()=>{}; Np=()=>{}; Qi=()=>{};
+        VA=()=>ke(fK,{view:k$(),onOpen:I$});
+        window.mountScore=()=>{
+            const gallery=Z();
+            gallery.topTab='pts'; gallery.plansAsked=true;
+            gallery.levels=[{level:10,points:100}];
+            const upgrades=[650,700,1000,9950,10000,...Array.from({length:22},(_,i)=>11000+i*1000)]
+                .map((price,i)=>({id:i+100,price,gain:500}));
+            gallery.cardInfo=new Map(upgrades.map(row=>[row.id,{name:'Card '+row.id,rating:87}]));
+            gallery.opp={base:'test|f|pc',owned:[],data:{upgrades}};
+            const screen=document.createElement('section'); screen.id='fodder-gg-gallery-screen';
+            Mn=Bt(VA());screen.append(Mn.element);document.body.append(screen);
+        };`);
+    const page = await browser.newPage();
+    try {
+        const errors = [];
+        page.on('pageerror', error => errors.push(error.message));
+        await page.route('**/*', route => {
+            const url = route.request().url();
+            if (url === eaURL) return route.fulfill({ contentType:'text/html', body:'<!doctype html><body></body>' });
+            if (url === 'https://fodder.gg/client.core.js') return route.fulfill({ contentType:'application/javascript',
+                body:offline, headers:{ 'access-control-allow-origin':'*' } });
+            return route.abort();
+        });
+        await page.goto(eaURL);
+        await bootScripts(page);
+        await page.evaluate(() => mountScore());
+        const rows = page.locator('.fdk-pg-who');
+        const panel = page.locator('.fgnew-score-ranking');
+        const summary = panel.locator('summary');
+        const minimum = panel.locator('input');
+        const more = page.locator('.fdk-gl-more button');
+        assert.match(await summary.innerText(), /10,000/);
+        assert.equal(await rows.count(), 20);
+        assert.match(await rows.first().innerText(), /Card 104/);
+        await more.click();
+        assert.equal(await rows.count(), 23);
+        assert.equal(await more.count(), 0);
+        await summary.click();
+        await minimum.fill('25000');
+        assert.equal(await rows.count(), 8);
+        assert.match(await rows.first().innerText(), /Card 119/);
+        assert.equal(await panel.locator('tbody tr').count(), 8);
+        await minimum.fill('');
+        assert.equal(await rows.count(), 8);
+        await minimum.fill('40000');
+        assert.equal(await rows.count(), 0);
+        assert.equal(await more.count(), 0);
+        await minimum.fill('650');
+        assert.equal(await rows.count(), 27);
+        assert.equal(await page.evaluate(() => __eaCalls.buys), 0);
+        assert.deepEqual(errors, []);
+        console.log('PASS hosted Gallery grid, price floor before Show more, and shared ranking input');
+    } finally { await page.close(); }
+}
 async function main() {
     const browser = await chromium.launch({ headless: true, ...(process.env.FC27_CHROMIUM_PATH ? { executablePath: process.env.FC27_CHROMIUM_PATH } : {}) });
     try {
+        const listingOnly = process.argv.includes('--purchase-listing');
+        if (listingOnly && !process.env.FC27_FODDER_CORE_PATH) throw new Error('Set FC27_FODDER_CORE_PATH to the hosted core for this regression');
+        if (process.env.FC27_FODDER_CORE_PATH) {
+            const core = fs.readFileSync(process.env.FC27_FODDER_CORE_PATH, 'utf8');
+            await require('./fodder-purchase-listing-browser.cjs')(browser, fodder, core, bootScripts, eaURL, publicBody);
+            if (listingOnly) return;
+            await require('./fodder-market-browser.cjs')(browser, fodder, core);
+            await checkNativeScoreRanking(browser, core);
+        }
         await checkGallerySidebar(browser);
         const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
         let goldRefreshed = false;

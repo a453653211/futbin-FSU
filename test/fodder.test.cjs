@@ -4,13 +4,49 @@ const vm = require('node:vm');
 const acorn = require('acorn');
 const { functions, read } = require('./helpers.cjs');
 const source = read(require('../release.json').fodder.file);
-const names = ['installFodderPublicBridge', 'patchFodderBuyRun', 'patchFodderLatestBridge', 'patchFodderGalleryBridge', 'galleryMarketable', 'parsePlayer', 'mergeRosters', 'checkVariantIds'];
+const names = ['installFodderPublicBridge', 'patchFodderBuyRun', 'patchFodderLatestBridge', 'patchFodderGalleryBridge', 'patchFodderScoreCandidates', 'useFodderMatchCheck', 'galleryMarketable', 'parsePlayer', 'mergeRosters', 'checkVariantIds'];
 const code = Object.values(functions(source, names)).join('\n');
 function setup(window = {}) {
     const ctx = { window, URL, Set, Map, Date, console, GM_xmlhttpRequest: () => { throw new Error('No live requests permitted'); },
         num: v => v !== null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null };
     vm.createContext(ctx); vm.runInContext(code, ctx); return ctx;
 }
+test('matching checks only selected items on demand, discards old prices and allows explicit retries', () => {
+    const { useFodderMatchCheck } = setup(), attempts = new Set(), requests = [];
+    let mode = 'listed', running = false, ids = [1], stops = 0;
+    let rows = { 1: { live:43000, typed:45250 }, 2: { live:20000 }, 3: { live:null } };
+    function render() {
+        return useFodderMatchCheck({
+            mode, rows, ids, running, ref:() => ({ current:attempts }), effect:callback => callback(),
+            check:items => requests.push(Array.from(items)), select:value => { mode = value; },
+            update:change => { rows = change(rows); }, stop:() => { stops++; }
+        });
+    }
+    render().selectBasis('live');
+    assert.deepEqual(requests, []);
+    assert.equal(rows[1].live, null);
+    assert.equal(rows[1].typed, null);
+    render(); render();
+    assert.deepEqual(requests, [[1]], 'a pending or failed lookup must not loop');
+    rows[1].live = 29000;
+    ids = [1, 2];
+    render();
+    assert.deepEqual(requests, [[1], [2]], 'a new selection does not requery a verified selection');
+    rows[2].live = 0;
+    render().requestQuotes(ids);
+    assert.equal(rows[1].live, null, 'refresh removes the old successful result before the request');
+    assert.equal(rows[2].live, null);
+    running = true;
+    ids = [1, 3]; render();
+    running = false;
+    ids = [1, 2, 3]; render();
+    assert.deepEqual(requests.at(-1), [2, 3], 'reselect an unpriced row skipped during a previous batch');
+    running = true; render().selectBasis('paid');
+    assert.equal(stops, 1);
+    running = false; render().selectBasis('live'); render();
+    assert.deepEqual(requests.at(-1), [1, 2, 3], 'reentering live mode starts a fresh round');
+});
+
 test('Fodder public bridge only allows explicit FC27 catalogue/player GET sources', () => {
     const replies = [], ctx = setup();
     const w = { location: { origin: 'https://www.ea.com' }, addEventListener() {}, postMessage: value => replies.push(value) };
@@ -21,9 +57,11 @@ test('Fodder public bridge only allows explicit FC27 catalogue/player GET source
     for (const url of [gold.replace('84-84', '82-82'), gold.replace('pc_price', 'ps_price'), gold.replace('gold', 'totw'),
         gold.replace('page=1', 'page=2'), gold + '&rating=85-85']) assert.equal(allow(url), false, url);
     for (const url of ['https://www.futbin.com/27/squads', 'https://www.futbin.com/27/totw/RTTK?holo=true',
+        'https://www.futbin.com/27/totw/Thunderstruck%20Team%202', 'https://www.futbin.com/27/totw/Thunderstruck%20Team%202?holo=true',
         'https://www.futbin.org/futbin/api/27/fetchPlayerInformationMinimal?ID=100&platform=PC']) assert.equal(allow(url), true, url);
     for (const url of ['https://www.ea.com/ut/game/fc27/transfermarket', 'https://www.futbin.com/26/squads',
         'https://www.futbin.com/27/squads?token=secret', 'https://www.futbin.com/27/totw/RTTK?x=1',
+        'https://www.futbin.com/27/totw/Team%2F2', 'https://www.futbin.com/27/totw/Team%25202',
         'https://user:password@www.futbin.com/27/squads', 'http://www.futbin.com/27/squads']) assert.equal(allow(url), false, url);
 });
 test('Fodder minimal metadata binds exact resource/version and platform price, rewards stay unavailable', () => {
@@ -59,6 +97,46 @@ test('Gallery adapter binds only one verified native loader and quote path, with
     assert.throws(() => c.patchFodderGalleryBridge(core.replace('/api/gallery/', '/changed/'), acorn), /唯一匹配/);
     assert.throws(() => c.patchFodderGalleryBridge(core.replace('galleryPrices(ids).catch', 'Promise.resolve({}).catch'), acorn), /报价接口/);
     assert.throws(() => c.patchFodderGalleryBridge(patched, acorn), /唯一匹配/);
+});
+test('Gallery filters native single-card recommendations before pagination and keeps goal plans and existing selections', () => {
+    let minimum = 10000;
+    const ctx = setup({ __fodderLatestCards: { scoreMinimum: () => minimum } });
+    // Keep the native candidate and pagination expressions, with a two-card page for this test.
+    const core = `
+        const SA = 2, v = null, f = key => key;
+        let refreshes = 0;
+        function ce(){refreshes++}
+        function ip(data){return new Map(data.map(card=>[card.id,card.price]))}
+        function Sp(plan,data,ids){return ids}
+        function scoreView(e,r,p=false,c=null){
+            let a=null,n=r,l=null,T=new Set(e.selected);
+            let x=ip(n,l),I=new Map(r.map((J)=>[J.id,J])),C=p?c.ids:[],_=C.length?C:e.goal?[]:r.map((J)=>J.id),R=e.ptsShown||SA;
+            let L=C.length?C:_.slice(0,R),ye=Sp(a,n,L,{byUp:I,price:x,picked:T,grouped:C.length>0});
+            return{levels:v,plan:ye,limit:R,moreLabel:!C.length&&_.length>R?f("gallery.showMore"):null,onMore:()=>{e.ptsShown=R+SA,ce()}}}
+    `;
+    const patch = text => ctx.patchFodderScoreCandidates(text, acorn);
+    assert.throws(() => patch(core.replace('gallery.showMore', 'changed')), /唯一匹配/);
+    assert.throws(() => patch(core + core), /唯一匹配/);
+    const patched = patch(core);
+    assert.throws(() => patch(patched), /唯一匹配/);
+    vm.runInContext(patched, ctx);
+    const gallery = { selected: [] };
+    const upgrades = [650, 10000, 9950, 11000, 0, 25000, NaN].map((price, id) => ({ id, price }));
+    const view = () => ctx.scoreView(gallery, upgrades);
+    assert.deepEqual(Array.from(view().plan), [1, 3]);
+    assert.equal(view().moreLabel, 'gallery.showMore');
+    view().onMore();
+    assert.deepEqual(Array.from(view().plan), [1, 3, 5]);
+    assert.equal(view().moreLabel, null);
+    minimum = 20000;
+    ctx.window.__fodderScoreCandidates.refresh();
+    assert.equal(vm.runInContext('refreshes', ctx), 2);
+    assert.deepEqual(Array.from(view().plan), [5]);
+    gallery.selected = [3];
+    assert.deepEqual(Array.from(view().plan), [3, 5]);
+    assert.deepEqual(Array.from(ctx.scoreView({ ...gallery, goal: 15 }, upgrades, true, { ids: [0, 2] }).plan), [0, 2]);
+    assert.deepEqual(Array.from(ctx.scoreView({ ...gallery, goal: 15 }, upgrades).plan), []);
+    assert.equal(upgrades.length, 7);
 });
 test('Gallery quote adapter retains sequential await and concurrent catch support after minification', async () => {
     const c = setup(), core = read('test/fixtures/fodder-core.js');

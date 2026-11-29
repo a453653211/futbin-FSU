@@ -32,7 +32,7 @@ function installFodderPublicBridge(w, channel) {
       if (u.protocol !== 'https:' || u.port || u.username || u.password || u.hash) return false;
       if (['www.futbin.com','futbin.com'].includes(u.hostname)) {
         if (/^\/27\/squads\/?$/.test(u.pathname)) return !u.search;
-        if (!/^\/27\/totw\/[A-Za-z0-9_-]+\/?$/.test(u.pathname)) return false;
+        if (!/^\/27\/totw\/[A-Za-z0-9_-]+(?:%20[A-Za-z0-9_-]+)*\/?$/.test(u.pathname)) return false;
         // FUTBIN serves the same promo's Holo roster under this one public query parameter.
         // Do not allow arbitrary queries, redirects, account endpoints, or another season.
         return !u.search || (Array.from(u.searchParams).length === 1 && u.searchParams.get('holo') === 'true');
@@ -111,7 +111,7 @@ function createFodderModalRetry(w) {
   const d = w.document;
   const INTERVAL = 300000;
   const VERSION = '0.5.4';
-  let ready = false, failure = '', selectedModal = null, panel = null, enabled = false;
+  let ready = false, failure = '', listingFailure = '', selectedModal = null, panel = null, enabled = false;
   let arm = null, active = null, ticker = null, observer = null, queued = false;
   let message = '加载循环功能…';
   const safe = (f, fallback = null) => { try { return f(); } catch (_) { return fallback; } };
@@ -182,6 +182,7 @@ function createFodderModalRetry(w) {
         '<span>自动循环购买（每轮间隔5分钟）</span></label>' +
         '<div style="margin:5px 0 0 26px;color:#aeb7c6;font-size:12px">仅重试本次未买到的球员，买齐自动停止。</div>' +
         '<div id="fg5m-buy-status" style="margin:5px 0 0 26px;font-size:12px;white-space:normal;overflow-wrap:anywhere"></div>' +
+        '<div id="fg5m-list-unavailable" hidden>买入后自动挂出暂不可用（在线核心接口已变化）。</div>' +
         '<button id="fg5m-buy-stop" type="button" style="display:none;margin:9px 0 0 26px;padding:5px 12px;min-height:0;width:auto;border:1px solid #677383;border-radius:6px;background:transparent;color:inherit;font-size:12px;line-height:1.5;cursor:pointer">停止循环</button>';
       panel.querySelector('input').addEventListener('change', e => {
         enabled = ready && e.target.checked;
@@ -215,6 +216,9 @@ function createFodderModalRetry(w) {
     if (!panel || !panel.isConnected) return;
     const check = panel.querySelector('input');
     check.disabled = !ready; check.checked = enabled;
+    const listingNotice = panel.querySelector('#fg5m-list-unavailable');
+    listingNotice.hidden = !listingFailure || selectedModal?.dataset.fgLatestBuy === 'true';
+    if (!listingNotice.hidden) listingNotice.title = listingFailure;
     const status = panel.querySelector('#fg5m-buy-status');
     const stopBtn = panel.querySelector('#fg5m-buy-stop');
     const showStop = !!active;
@@ -433,6 +437,7 @@ function createFodderModalRetry(w) {
   init();
   return Object.freeze({ createRun, stop,
     ready: () => { ready = true; failure = ''; message = '勾选后，点击下方“开始购买”。'; queueScan(); },
+    listingUnavailable: error => { listingFailure = error.message; queueScan(); },
     unavailable: e => { ready = false; failure = String(e && e.message || e || '核心接口不匹配'); queueScan(); },
     status: () => ({ version: VERSION, ready, enabled, phase: active ? active.phase : 'idle', round: active ? active.round : 0,
       remaining: active ? pending(active).length : 0, message, error: failure })
@@ -594,6 +599,290 @@ function patchFodderGalleryBridge(source, parser) {
   return { source: output };
 }
 
+/* Filter the native single-card list before pagination. Goal plans keep their original IDs. */
+function patchFodderScoreCandidates(source, parser) {
+  const candidates = 'x=ip(n,l),I=new Map(r.map((J)=>[J.id,J])),C=p?c.ids:[],_=C.length?C:e.goal?[]:r.map((J)=>J.id),R=e.ptsShown||SA';
+  const pagination = 'limit:R,moreLabel:!C.length&&_.length>R?f("gallery.showMore"):null,onMore:()=>{e.ptsShown=R+SA,ce()}}}';
+  const start = source.indexOf(candidates), end = source.indexOf(pagination);
+  const marker = 'window.__fodderScoreCandidates=';
+  if (start < 0 || end < start || source.includes(marker) ||
+      source.indexOf(candidates, start + candidates.length) !== -1 ||
+      source.indexOf(pagination, end + pagination.length) !== -1 ||
+      !source.slice(start, end).includes('Sp(a,n,L,{byUp:I,price:x,picked:T,grouped:C.length>0})'))
+    throw new Error('提升分数原生候选接口未唯一匹配');
+  const filtered = candidates.replace('r.map((J)=>J.id)', `r.filter(J=>{
+    const price=Number(x.get(J.id));
+    return e.selected.includes(J.id)||(Number.isSafeInteger(price)&&price>=window.__fodderLatestCards.scoreMinimum());
+  }).map(J=>J.id)`);
+  const after = end + pagination.length;
+  const output = source.slice(0, start) + filtered + source.slice(start + candidates.length, after) +
+    `\n${marker}Object.freeze({refresh:()=>ce()});\n` + source.slice(after);
+  parser.parse(output, { ecmaVersion:'latest', sourceType:'script' });
+  return output;
+}
+
+// This state lives in one native listing dialog. It schedules checks only in live mode.
+function useFodderMatchCheck({ ref, effect, mode, select, rows, update, ids, running, check, stop }) {
+  const attempted = ref(new Set()).current;
+  function clearQuotes(selected) {
+    update(previous => Object.fromEntries(Object.entries(previous).map(([id, row]) => {
+      if (!selected) return [id, { ...row, typed:null, live:null, wrong:false }];
+      return [id, selected.has(id) ? { ...row, live:null, wrong:false } : row];
+    })));
+  }
+  function selectBasis(basis) {
+    if (running) stop();
+    if (basis === 'live') {
+      attempted.clear();
+      clearQuotes();
+    }
+    select(basis);
+  }
+  function requestQuotes(targets) {
+    if (mode === 'live') {
+      for (const id of targets) attempted.add(id);
+      clearQuotes(new Set(targets.map(String)));
+    }
+    check(targets);
+  }
+  effect(() => {
+    if (mode !== 'live') return;
+    const selected = new Set(ids);
+    for (const id of attempted) if (!selected.has(id)) attempted.delete(id);
+    if (running) return;
+    const missing = ids.filter(id => !attempted.has(id));
+    if (missing.length) requestQuotes(missing);
+  }, [mode, rows, running]);
+  return { attempted, selectBasis, requestQuotes };
+}
+
+/* Match the verified bulk-list panel and its native, read-only market checker as one unit. */
+function patchFodderMarketPreview(source, parser) {
+  function unique(anchor) {
+    const index = source.indexOf(anchor);
+    if (index < 0 || source.indexOf(anchor, index + anchor.length) >= 0)
+      throw new Error('重新挂牌查价接口未唯一匹配：' + anchor.slice(0, 60));
+    return index;
+  }
+  function replaceOnce(anchor, replacement) {
+    const index = unique(anchor);
+    source = source.slice(0, index) + replacement + source.slice(index + anchor.length);
+  }
+  unique('if(!i.has(s.defId))i.set(s.defId,[]);i.get(s.defId).push(s)');
+  unique('r.defId=[Number(e)],r.count=_k,r.disableOverrides=!0');
+  unique('w.filter((R)=>R&&R.definitionId===Number(e))');
+  unique('function Fg(){try{let e=window.services?.User?.getUser?.()?.getSelectedPersona?.()');
+  unique('function Ge(){let e=(n)=>{if(!n)return null;try{if(n.isPC===!0)return"pc"');
+  const price = 'me.live!=null?me.live:H.known';
+  replaceOnce(price, 'v==="live"?(attempted.has(H.id)?me.live:0):me.live!=null?me.live:H.known');
+  replaceOnce('value:v,onChange:m,options:[...t.some((H)=>H.listed>0)', 'value:v,onChange:selectBasis,options:[...t.some((H)=>H.listed>0)');
+  replaceOnce('le(l,"bulk list onCheck failed",ye)', 'le(requestQuotes,"bulk list onCheck failed",ye)');
+  const panelView = 'return h("div",{class:"fdk-bl",children:';
+  replaceOnce(panelView, `const {attempted,selectBasis,requestQuotes}=(${useFodderMatchCheck.toString()})({
+    ref:$e,effect:ha,mode:v,select:m,rows:I,update:C,ids:ye,running:_.running,check:l,stop:c
+  });` + panelView);
+  replaceOnce('ha(()=>{let H=(ue)=>v==="live"&&I[ue.id].typed==null', 'bt(()=>{let H=(ue)=>v==="live"&&I[ue.id].typed==null');
+  replaceOnce('I[ue.id].on&&(H(ue)||W(ue)>0)', 'I[ue.id].on&&W(ue)>0&&!(H(ue)&&I[ue.id].wrong)');
+  replaceOnce('items:me,ticked:J,checking:_.running', 'items:me,ticked:J,checking:_.running||(v==="live"&&me.length<J.length)');
+  replaceOnce('{live:me,wrong:ze,on:ze?!1:ue[Ee].on}', '{live:me,checkedAt:Date.now(),wrong:ze,on:ze?!1:ue[Ee].on}');
+  replaceOnce('class:"fdk-bl-pricecell",children:[h(Bq', `class:"fdk-bl-pricecell",
+    title:v==="live"&&J.live>0&&J.typed==null&&T(H)==null
+      ?"EA 查价 "+new Date(J.checkedAt).toLocaleTimeString():undefined,children:[h(Bq`);
+  replaceOnce('placeholder:p("price"),onType:(Ee)=>Q(H,Ee)', `placeholder:v==="live"&&J.on
+    ? (J.live===0?"无报价":_.running||!attempted.has(H.id)?"待查":"未确认")
+    :p("price"),onType:(Ee)=>Q(H,Ee)`);
+
+  const query = 'async function dR(e,t,n,r){let o=new Set(n),i=new Map;';
+  replaceOnce(query, query + `
+    const live = e.value().from === "live";
+    const active = () => !r.stopped && (!live || (r.valid() && e.value().from === "live"));
+    const wanted = rows => active() && (!live || rows.some(row => e.value().ticked.includes(row.id)));
+  `);
+  replaceOnce('if(e.progress({done:a,current:l[0].id}),await wa(Ik),r.stopped)break;',
+    'if(!wanted(l))continue;e.progress({done:a,current:l[0].id});await wa(Ik);if(!wanted(l))continue;');
+  const lookup = 'u=await Ns(s,Object.assign({hints:l[0].hints,pace:Jd},c));';
+  replaceOnce(lookup, lookup.replace('pace:Jd', 'pace:Jd,cancelled:()=>!wanted(l)') + `
+    if (!wanted(l)) continue;
+    if (live && (!u.complete || !(u.lowest>0))) {
+      e.setLive(l.map(row=>row.id), u.complete ? 0 : null);
+      a+=l.length; continue;
+    }`);
+  const fetchPage = 'let m=await or(window.services.Item.searchTransferMarket(r,1),_L)';
+  replaceOnce(fetchPage, 'if(t?.cancelled?.())return {lowest:null,complete:false};' + fetchPage);
+  const control = 'let w={stopped:!1},k=Number(ae("list.duration"))';
+  replaceOnce(control, `const owner=Fg(), market=Ge();
+    let w={stopped:false,valid:()=>!!owner&&owner===Fg()&&market===Ge()},k=Number(ae("list.duration"))`);
+  replaceOnce('onCheck:(C)=>{w.stopped=!1,dR(x,c,C,w).catch((_)=>d.debug("bulk list: check failed",_))}',
+    `onCheck:(ids)=>{if(w.reading)return;w.reading=true;w.stopped=false;
+      dR(x,c,ids,w).catch(error=>d.debug("bulk list: check failed",error)).finally(()=>{w.reading=false})}`);
+  replaceOnce('if(m.disabled)return;let C=x.value(),_=new Map(c.map((P)=>[P.id,P]))',
+    'if(m.disabled)return;let C=x.value();if(C.checking||(C.from==="live"&&!w.valid()))return;let _=new Map(c.map((P)=>[P.id,P]))');
+  // The original confirmation checks the market again. A truncated search cannot establish a floor.
+  replaceOnce('o=r&&r.lowest!=null?r.lowest:0;if(o>0&&!e.searchType&&r.complete)fa(e.defId,o)',
+    'o=r&&r.complete&&r.lowest!=null?r.lowest:0;if(o>0&&!e.searchType)fa(e.defId,o)');
+  parser.parse(source, { ecmaVersion:'latest', sourceType:'script' });
+  return source;
+}
+
+function fodderListingPrices(paid, lowest, limits, increment, minBid, minBuy) {
+  const positive = n => Number.isSafeInteger(n) && n > 0;
+  const minimum = Number(limits?.minimum), maximum = Number(limits?.maximum);
+  if (![paid, lowest, minimum, maximum, minBid, minBuy].every(positive) || maximum <= minimum)
+    throw new Error('成交价、市场最低价或 EA 价格范围不完整');
+  // A bid can win at the opening price. Permit at most the requested 100-coin margin there.
+  let buyNow = Math.max(lowest, Math.ceil(paid * 100 / 95), minimum, minBuy);
+  const tick = increment(buyNow);
+  if (!positive(tick)) throw new Error('无法确认 EA 价格档位');
+  buyNow = Math.ceil(buyNow / tick) * tick;
+  const below = increment(buyNow - 1);
+  if (!positive(below)) throw new Error('无法确认 EA 起拍价档位');
+  let start = Math.max(minimum, minBid, buyNow - below);
+  if (start >= buyNow || start * 95 < (paid - 100) * 100) {
+    start = buyNow;
+    const above = increment(start);
+    if (!positive(above)) throw new Error('无法确认 EA 一口价档位');
+    buyNow += above;
+  }
+  if (buyNow > maximum) throw new Error('保本挂牌价超出这张卡的 EA 价格上限');
+  return { start, buyNow };
+}
+
+function createFodderPurchaseListing(w, api, prices) {
+  function mount(root) {
+    if (!root || root.firstElementChild) return;
+    const label = w.document.createElement('label'), input = w.document.createElement('input');
+    input.type = 'checkbox'; input.autocomplete = 'off'; input.checked = false;
+    input.style.cssText = 'appearance:auto;width:17px;height:17px;accent-color:#10b98a';
+    label.style.cssText = 'display:flex;gap:8px;align-items:center;cursor:pointer;font-weight:600';
+    label.append(input, '买入后自动挂出（3小时）');
+    const hint = w.document.createElement('div'), result = w.document.createElement('output');
+    hint.textContent = '每张成交后重查最低一口价，按 5% 手续费保本。';
+    hint.style.cssText = 'margin-left:25px;font-size:12px';
+    result.style.cssText = 'display:block;margin-left:25px;overflow-wrap:anywhere';
+    result.setAttribute('aria-live', 'polite'); root.append(label, hint, result);
+  }
+  function begin(root) {
+    const input = root?.querySelector('input');
+    if (!input?.checked) return null;
+    const owner = api.scope(), result = root.querySelector('output'), handled = new Set();
+    if (!owner) { result.textContent = '无法确认账号或平台，请重新打开购买窗口。'; throw new Error(result.textContent); }
+    let failed = false, listed = 0;
+    const active = () => !failed && root.isConnected && input.checked && owner === api.scope() &&
+      !w.__fodder?.cancel?.on && !w.info?.run?.smartSbc && !w.info?.run?.highValue;
+    async function afterBought(target, bought, paid, stopped) {
+      const id = String(bought?.id ?? ''), version = Number(target.resourceId);
+      const name = target.name || String(version);
+      const check = () => {
+        if (!active() || stopped()) throw new Error('窗口已关闭、任务已停止或账号已切换');
+      };
+      const request = async (make, failure) => {
+        await api.pace(); check();
+        const reply = await api.observe(make(), 15000);
+        if (!reply?.success) throw new Error(failure + (reply?.status ? '（' + reply.status + '）' : ''));
+        return reply;
+      };
+      try {
+        check();
+        if (!/^[1-9]\d*$/.test(id) || (typeof bought.id === 'number' && !Number.isSafeInteger(bought.id)) ||
+            !Number.isSafeInteger(version) || version <= 0 || Number(bought.definitionId) !== version ||
+            !Number.isSafeInteger(paid) || paid <= 0 || handled.has(id))
+          throw new Error('无法确认本次成交实例或成交价');
+        handled.add(id);
+        result.textContent = name + ' 已买入，正在核对卡片和市场最低价…';
+        const inventory = await request(() => {
+          w.repositories.Item.setDirty(w.ItemPile.PURCHASED);
+          return w.services.Item.requestUnassignedItems();
+        }, '未能读取未分配区');
+        check();
+        const copies = api.items(inventory)?.filter(card => String(card.id) === id);
+        const item = copies?.length === 1 ? copies[0] : null;
+        if (!item || Number(item.definitionId) !== version || item.isPlayer?.() !== true || item.concept ||
+            item.tradable !== true || Number(item.untradeableCount) > 0)
+          throw new Error('未在未分配区确认刚买到的可交易卡');
+        if (!item.hasPriceLimits())
+          await request(() => w.services.Item.requestMarketData(item), '未能读取 EA 价格范围');
+        await api.pace(); check();
+        const quote = await api.search(version, { cancelled:() => !active() || stopped() });
+        check();
+        if (!quote?.complete || !(quote.lowest > 0)) throw new Error('未查到可确认的实时最低一口价');
+        const { start, buyNow } = prices(paid, quote.lowest, item.getPriceLimits(), api.increment, api.minBid(), api.minBuy());
+        await request(() => w.services.Item.list(item, start, buyNow, 10800), '挂牌未确认，请核对转会名单和未分配区');
+        listed++;
+        result.textContent = '已挂出 ' + listed + ' 张 · ' + name + ' · 买入 ' + paid.toLocaleString() +
+          ' · 市场最低 ' + quote.lowest.toLocaleString() + ' · 起拍 ' + start.toLocaleString() + ' · 一口价 ' + buyNow.toLocaleString();
+        return true;
+      } catch (error) {
+        failed = true;
+        result.textContent = name + ' 已买入，自动挂牌停止：' + error.message + '。已确认挂出 ' + listed + ' 张。';
+        return false;
+      }
+    }
+    return { active, afterBought };
+  }
+  function beginNative() {
+    const slots = [...w.document.querySelectorAll('[data-fg-native-list]')].filter(slot => slot.getClientRects().length);
+    if (slots.length > 1 && slots.some(slot => slot.querySelector('input')?.checked))
+      throw new Error('请只打开一个图鉴购买窗口后再开始自动挂牌');
+    return begin(slots[0]);
+  }
+  return { mount, begin, beginNative };
+}
+
+// Add the option only to Gallery settings and await it inside the verified native buy loop.
+function patchFodderPurchaseListing(source, parser) {
+  function unique(anchor) {
+    const at = source.indexOf(anchor);
+    if (at < 0 || source.indexOf(anchor, at + anchor.length) >= 0)
+      throw new Error('图鉴自动挂牌接口未唯一匹配：' + anchor.slice(0, 65));
+    return at;
+  }
+  function replace(anchor, replacement) {
+    const at = unique(anchor);
+    source = source.slice(0, at) + replacement + source.slice(at + anchor.length);
+  }
+  // Only the bindings may vary. Require one complete, recognizable expression per interface.
+  function match(pattern) {
+    const matches = [...source.matchAll(pattern)];
+    if (matches.length !== 1) throw new Error('图鉴自动挂牌接口未唯一匹配：' + pattern.source.slice(0, 65));
+    return matches[0];
+  }
+  match(/r\.defId=\[Number\(e\)\],r\.count=[\w$]+,r\.disableOverrides=!0/g);
+  for (const anchor of ['async function Ns(e,t){let n=Number(t&&t.ceiling)',
+    'w.filter((R)=>R&&R.definitionId===Number(e))',
+    'throw Error("EA services unavailable");try{window.services.Item.clearTransferMarketCache()}',
+    'if(l&&l.success)return{bought:!0,item:a,price:s,proven:', 'if(t.onBought)t.onBought(s,l,c)',
+    'await or(window.services.Item.list(s,g.start,g.buyNow,t),', 'await or(window.services.Item.requestMarketData(e),',
+    'function wa(e){let t=window.__fodder.marketGate=window.__fodder.marketGate||{queue:Promise.resolve(),lastAt:0}',
+    '=[3600,10800,21600,43200,86400,259200]']) unique(anchor);
+  match(/function yn\(e,t\)\{let n=[\w$]+\(t\);if\(!n\)return 0;let r=n\.find\(\(o\)=>e>=o\.min\);return r&&r\.inc>0\?r\.inc:0\}/g);
+  const persona = match(/function ([\w$]+)\(\)\{try\{let e=window\.services\?\.User\?\.getUser\?\.\(\)\?\.getSelectedPersona\?\.\(\);return e&&e\.id!=null\?String\(e\.id\):null/g)[1];
+  const platform = match(/function ([\w$]+)\(\)\{let e=\(n\)=>\{if\(!n\)return null;try\{if\(n\.isPC===!0\)return"pc";if\(n\.isXbox===!0\|\|n\.isPlaystation===!0\|\|n\.isSwitch===!0\)return"console"/g)[1];
+  const items = match(/function ([\w$]+)\(e\)\{try\{let t=e&&e\.response&&e\.response\.items,n=t&&t\.toArray\?t\.toArray\(\):Array\.isArray\(t\)\?t:null;if\(n\)return n\.filter\(\(r\)=>r&&r\.id!=null\)/g)[1];
+  const minBid = match(/function ([\w$]+)\(\)\{return Number\(window\.AUCTION_MIN_BID\)\|\|150\}/g)[1];
+  const minBuy = match(/function ([\w$]+)\(\)\{return Number\(window\.AUCTION_MIN_BUY\)\|\|200\}/g)[1];
+  const setup = match(/async function [\w$]+\(e,t,n\)\{let r=Z\(\),o=r\.sets\.get\([\w$]+\(e,t\.slug\)\);if\(!o\|\|r\.run&&r\.run\.running\)return;if\(!await ([\w$]+)\(\)\)return;/g);
+  const settings = match(/function ([\w$]+)\(e\)\{let t=Z\(\);if\(!t\.settings\)return null;let n=t\.selected\.map\(\(r\)=>[\w$]+\(e,r\)\)\.filter\(\(r\)=>r&&!r\.collected&&r\.price>0\)\.map\(\(r\)=>\(\{resourceId:r\.id,price:r\.price,name:r\.name\}\)\);return Bs\(n\)\}/g);
+  // The score picker and the set picker share this native Gallery settings builder. SBC sheets bypass it.
+  unique('run:r.run,settings:' + settings[1] + '(e),market:');
+  replace(settings[0], settings[0].replace('return Bs(n)', 'return {...Bs(n),__fgGalleryListing:true}'));
+  replace(setup[0], `window.__fodderPurchaseListing=(${createFodderPurchaseListing.toString()})(window,{
+    scope:()=>{const owner=${persona}(),persona=window.services?.User?.getUser?.()?.getSelectedPersona?.(),market=${platform}();
+      return owner && persona && market && [owner,persona.sku??persona._sku??"",market].join(":")},
+    pace:()=>wa(),observe:(obs,ms)=>or(obs,ms),items:r=>${items}(r),search:(id,opts)=>Ns(id,opts),
+    increment:n=>yn(n,false),minBid:()=>${minBid}(),minBuy:()=>${minBuy}()
+  },${fodderListingPrices.toString()});\n` + setup[0].replace(`if(!await ${setup[1]}())return;`,
+    `const autoList=window.__fodderPurchaseListing.beginNative();if(!await ${setup[1]}()||(autoList&&!autoList.active()))return;`));
+  const run = match(/r\.run=[\w$]+\(a,\{leaveUnassigned:!0,onBought:\(c\)=>[\w$]+\(o,Number\(c\.resourceId\)\),onChange:\(\)=>[\w$]+\(\)\}\),await r\.run\.done/g)[0];
+  replace(run, run.replace('leaveUnassigned:', '__fgListing:autoList,leaveUnassigned:'));
+  match(/function [\w$]+\(\{settings:e,run:t,count:n,total:r,labels:o,onChange:i,onBack:a,note:s\}\)\{ee\("tokens"\),ee\("gallery"\);let l=!!\(t&&t\.running\)/g);
+  replace('C,h("div",{class:"fdk-gl-buy-sum"', 'e.__fgGalleryListing?h("fieldset",{"data-fg-native-list":"",class:"fdk-gl-buy-row",disabled:l,ref:window.__fodderPurchaseListing.mount}):null,C,h("div",{class:"fdk-gl-buy-sum"');
+  replace('isStopped:()=>i.stopping,report:(s)=>', '__fgListing:t.__fgListing,isStopped:()=>i.stopping||(t.__fgListing&&!t.__fgListing.active()),report:(s)=>');
+  const bought = 'catch(U){d.warn("onBought handler failed",U)}k=!0;break';
+  replace(bought, bought.replace('k=!0;', 'if(t.__fgListing&&!await t.__fgListing.afterBought(m,P.item,P.price,t.isStopped))p="listing";k=!0;'));
+  parser.parse(source, { ecmaVersion:'latest', sourceType:'script' });
+  return source;
+}
+
 /* Restore the native Gallery tab while keeping the hub's Gallery tile. */
 function patchFodderGalleryTab(source, parser) {
   const screenId = 'fodder-gg-gallery-screen', tabId = 'fodder-gg-gallery-tab';
@@ -693,7 +982,8 @@ function createFodderLatestCards(w, channel) {
   const LIST_URL = `https://www.futbin.com/${YEAR}/squads`;
   const FODDER_SOURCE = `https://www.futbin.com/${YEAR}/squad-building-challenges/cheapest-item-score`;
   const LIST_TTL = 10 * 60 * 1000, PRICE_TTL = 5 * 60 * 1000;
-  const cacheKey = 'fg-latest-public-catalogue-v2-' + YEAR;
+  const cacheKey = 'fg-latest-public-catalogue-v3-' + YEAR;
+  const squadSlug = /^[A-Za-z0-9_-]+(?:%20[A-Za-z0-9_-]+)*$/;
   let bridgeReady = false, bridgeError = '', galleryError = '', picker = null, dialog = null;
   let squads = [], listAt = 0, current = null, generation = 0, loading = false, listing = false;
   let variantFilter = 'all';
@@ -808,8 +1098,8 @@ function createFodderLatestCards(w, channel) {
     let order = 0;
     for (const a of doc.querySelectorAll('a[href]')) {
       let u; try { u = new URL(a.getAttribute('href'), LIST_URL); } catch (_) { continue; }
-      const match = u.pathname.match(new RegExp('^/' + YEAR + '/totw/([A-Za-z0-9_-]+)/?$'));
-      if (!match || u.protocol !== 'https:' || !['www.futbin.com', 'futbin.com'].includes(u.hostname)) continue;
+      const match = u.pathname.match(new RegExp('^/' + YEAR + '/totw/([^/]+)/?$'));
+      if (!match || !squadSlug.test(match[1]) || u.protocol !== 'https:' || !['www.futbin.com', 'futbin.com'].includes(u.hostname)) continue;
       // Normal and Holo are variants within ONE activity, never two of the three recent activities.
       if (u.search && !(Array.from(u.searchParams).length === 1 && u.searchParams.get('holo') === 'true')) continue;
       const raw = txt(a);
@@ -825,7 +1115,7 @@ function createFodderLatestCards(w, channel) {
       const hasCreated = /Created\s*[:：]?/i.test(raw);
       // Simple navigation links and the text prefix in the preview agree on the actual squad name.
       const fromSource = (hasCreated || !preview) ? squadTitle(raw, match[1]) : '';
-      const name = fromSource || `EA FC ${YEAR} ${match[1].replace(/([a-z])([A-Z])/g, '$1 $2')}`;
+      const name = fromSource || `EA FC ${YEAR} ${decodeURIComponent(match[1]).replace(/([a-z])([A-Z])/g, '$1 $2')}`;
       const confidence = fromSource ? (hasCreated ? 3 : 4) : 0;
       const countMatch = context.match(/View all\s+(\d+)\s+Players/i);
       const record = { slug: match[1], name, nameConfidence: confidence,
@@ -1418,7 +1708,7 @@ function createFodderLatestCards(w, channel) {
       const updated = await refreshGalleryQuotes(rows, plat, scope, active);
       if (!active()) return;
       batchCache.set(batch.slug, { rows: rows.map(c => updated.get(c.resourceId)) });
-      renderCards(); showMessage(`${batch.name} · ${rows.length} 张 · ${rows.filter(c => eligible(updated.get(c.resourceId))).length} 张可选。切换球队会保留选择；买到后留在未分配区，不提交收藏馆。`);
+      renderCards(); showMessage(`${batch.name} · ${rows.length} 张 · ${rows.filter(c => eligible(updated.get(c.resourceId))).length} 张可选。切换球队会保留选择，买到后默认留在未分配区。`);
     } catch (error) { if (picker && gen === generation) showMessage(error.message, true); }
     finally { if (gen === generation) { loading = false; renderTabs(); renderVariantFilters(); updateSummary(); } }
   }
@@ -1746,8 +2036,11 @@ function createFodderLatestCards(w, channel) {
       b.dataset.tries = String(n); attemptButtons.append(b);
     }
     const note = el('p', 'fgnew-muted', multi
-      ? '按每张卡设置的目标数量购买。同一版本每轮最多买1张；未买够则每5分钟重试。仍由原购买引擎执行，买到后留在未分配区。'
-      : '每个所选版本本次只买1张；买到后留在未分配区，不提交收藏馆。');
+      ? '按目标数量购买，同一版本每轮最多买1张，未买够则每5分钟重试。默认留在未分配区。'
+      : '每个所选版本本次只买1张。默认留在未分配区。');
+    const listingOption = el('div', 'fgnew-list-option');
+    if (w.__fodderPurchaseListing) w.__fodderPurchaseListing.mount(listingOption);
+    else listingOption.textContent = '买入后自动挂牌暂不可用（在线核心未接入）。';
     const progress = el('section', 'fgnew-run-summary'); progress.hidden = true;
     progress.setAttribute('aria-label', '购买进度');
     const progressLine = el('div', 'fgnew-progress-line');
@@ -1765,7 +2058,7 @@ function createFodderLatestCards(w, channel) {
       line.append(el('span', '', text), value); totals.append(line); totalValues.set(key, value);
     }
     const runInfo = el('div', 'fgnew-run-info'); runInfo.setAttribute('role', 'status'); runInfo.setAttribute('aria-live', 'polite');
-    right.append(rangeTitle, range.element, attempts, note, progress, totals, runInfo); body.append(tableWrap, right);
+    right.append(rangeTitle, range.element, attempts, listingOption, note, progress, totals, runInfo); body.append(tableWrap, right);
     const foot = el('footer', 'fgnew-footer');
     const close = button('关闭', closeDialog), start = button('开始购买', startBuying, 'primary');
     const stopSingle = button('停止购买', () => stopTask('已手动停止购买'), 'fgnew-single-stop'); stopSingle.hidden = true;
@@ -1785,7 +2078,12 @@ function createFodderLatestCards(w, channel) {
       setText(totalValues.get('players'), `${totalCopies} 张（${targets.length} 种）`);
       setText(totalValues.get('low'), format(lower)); setText(totalValues.get('high'), format(upper));
     }
-    function lockSettings(value) { range.disable(value); for (const b of attemptButtons.children) b.disabled = value; }
+    function lockSettings(value) {
+      range.disable(value);
+      const listingCheck = listingOption.querySelector('input');
+      if (listingCheck) listingCheck.disabled = value;
+      for (const b of attemptButtons.children) b.disabled = value;
+    }
     function boughtTotal() { let sum = 0; for (const n of boughtCounts.values()) sum += n; return sum; }
     function stopTask(reason = '已手动停止购买') {
       const task = purchaseTask;
@@ -1867,7 +2165,8 @@ function createFodderLatestCards(w, channel) {
       }
       stopSingle.hidden = !task.running || task.stopping;
       if (completed) {
-        const reason = task.stopped === 'user' ? '已手动停止' : task.stopped ? `购买已中止（${String(task.stopped)}）`
+        const reason = task.stopped === 'user' ? '已手动停止' : task.stopped === 'listing' ? '自动挂牌未完成，购买已停止'
+          : task.stopped ? `购买已中止（${String(task.stopped)}）`
           : remaining ? '本次购买未完成' : '本次已全部买齐';
         setText(runInfo, `${reason}：已买 ${bought}/${totalCopies} 张，尚需 ${remaining} 张。${notice || ''}`);
       } else setText(runInfo, notice);
@@ -1891,12 +2190,14 @@ function createFodderLatestCards(w, channel) {
       starting = true; start.disabled = true; lockSettings(true); notice = '';
       try {
         assertYear();
+        const autoList = w.__fodderPurchaseListing?.begin(listingOption);
         // Risk confirmation stays in the original Fodder component; never bypass this step.
         ownDialog.style.zIndex = '50'; if (picker) picker.style.zIndex = '49';
         const consent = await w.__fodderLatestBridge.risk();
         ownDialog.style.zIndex = ''; if (dialog === ownDialog && picker) picker.style.zIndex = '';
         if (!consent) return;
         if (dialog !== ownDialog || !ownDialog.isConnected) return;
+        if (autoList && !autoList.active()) throw new Error('挂牌任务的账号或窗口已改变，请重新选卡');
         if (targets.some(c => c.scope && c.scope !== safe(accountScope))) throw new Error('账号或平台已改变，请重新选卡');
         if (targets.some(c => Date.now() - c.priceAt > PRICE_TTL)) throw new Error('参考价格已过期，请关闭窗口、刷新价格并重新确认');
         const frozenPrefs = Object.freeze(Object.assign({}, prefs));
@@ -1912,7 +2213,7 @@ function createFodderLatestCards(w, channel) {
           for (const c of stillNeeded) lastOutcome.delete(c.resourceId);
           // Every round has unique card IDs; native runner handles the real EA buy transaction.
           const native = w.__fodderLatestBridge.run(stillNeeded.map(c => ({ resourceId: c.resourceId, price: c.price, name: purchaseName(c) })), {
-            leaveUnassigned:true, keepDuplicates:true, __fgLatestBuy:true, __fgLatestPrefs:frozenPrefs,
+            leaveUnassigned:true, keepDuplicates:true, __fgLatestBuy:true, __fgLatestPrefs:frozenPrefs, __fgListing:autoList,
             onBought:(target, _item, paid) => recordBought(target.resourceId, paid),
             onChange:() => paintRun()
           });
@@ -2034,7 +2335,8 @@ function createFodderLatestCards(w, channel) {
       .sort((a, b) => b.gain / b.price - a.gain / a.price || a.price - b.price || a.id - b.id);
   }
 
-  let scorePanel, scoreMinimum, scoreResults, scoreRenderKey;
+  let scorePanel, scoreSummary, scoreMinimum, scoreResults, scoreRenderKey;
+  let minimumScorePrice = 10000;
   function renderScoreRanking() {
     if (!scorePanel?.open) return;
     const core = w.__fodder, gallery = core?.gallery, opp = gallery?.opp;
@@ -2088,12 +2390,24 @@ function createFodderLatestCards(w, channel) {
       scorePanel = el('details', 'fgnew-score-ranking');
       const label = el('label', '', '最低卡价（金币）');
       scoreMinimum = el('input'); scoreMinimum.type = 'number'; scoreMinimum.min = '1'; scoreMinimum.step = '1';
-      scoreMinimum.value = '10000'; label.append(scoreMinimum);
+      scoreMinimum.value = String(minimumScorePrice); label.append(scoreMinimum);
+      scoreSummary = el('summary');
       scoreResults = el('div', 'fgnew-score-results');
-      scorePanel.append(el('summary', '', '大卡性价比排行'), label, scoreResults);
+      scorePanel.append(scoreSummary, label, scoreResults);
       scorePanel.addEventListener('toggle', renderScoreRanking);
-      scoreMinimum.addEventListener('input', renderScoreRanking);
+      scoreMinimum.addEventListener('input', () => {
+        const price = scoreMinimum.valueAsNumber;
+        if (Number.isSafeInteger(price) && price >= 1 && price !== minimumScorePrice) {
+          minimumScorePrice = price;
+          w.__fodderScoreCandidates?.refresh();
+          attachScoreRanking();
+        }
+        renderScoreRanking();
+      });
     }
+    const summary = w.__fodderScoreCandidates ? `大卡性价比排行 · 最低卡价 ${format(minimumScorePrice)}` :
+      '大卡性价比排行 · 原列表筛选未接入';
+    setText(scoreSummary, summary);
     if (forms[0].nextElementSibling !== scorePanel) forms[0].after(scorePanel);
     renderScoreRanking();
   }
@@ -2214,7 +2528,7 @@ button.fgnew-entry:hover,button.fgnew-entry:focus-visible,button.fgnew-entry.fgn
     installStyles();
     const cached = safe(() => JSON.parse(w.localStorage.getItem(cacheKey)));
     if (cached && Array.isArray(cached.squads) && Date.now() - cached.at < LIST_TTL &&
-        cached.squads.length > 0 && cached.squads.length <= 3 && cached.squads.every(s => typeof s.slug === 'string' && /^[A-Za-z0-9_-]+$/.test(s.slug) && typeof s.name === 'string' && /^EA FC 27 /.test(s.name))) {
+        cached.squads.length > 0 && cached.squads.length <= 3 && cached.squads.every(s => typeof s?.slug === 'string' && squadSlug.test(s.slug) && typeof s.name === 'string' && /^EA FC 27 /.test(s.name))) {
       squads = cached.squads.map(s => Object.assign({}, s, { url: `https://www.futbin.com/${YEAR}/totw/${s.slug}` })); listAt = cached.at;
     }
     entryTimer = w.setInterval(attachEntry, 1000); attachEntry();
@@ -2230,6 +2544,7 @@ button.fgnew-entry:hover,button.fgnew-entry:focus-visible,button.fgnew-entry.fgn
     ready: () => { bridgeReady = true; bridgeError = ''; updateSummary(); },
     unavailable: e => { bridgeReady = false; bridgeError = String(e?.message || e || '核心结构不匹配'); updateSummary(); },
     galleryUnavailable: e => { galleryError = String(e?.message || e || '收藏馆核心结构不匹配'); updateSummary(); },
+    scoreMinimum: () => minimumScorePrice,
     status: () => ({ version: VERSION, ready: bridgeReady, galleryReady: bridgeReady && !!w.__fodderGalleryBridge,
       galleryError, running: !!(starting || currentRun?.running), error: bridgeError, batches: squads.map(s => s.name), selected: selected.size, tabMatched: !!findGalleryTabRow(), entryVisible: isVisible(entries.get('latest')) }),
     // Pure, read-only parsers for local regression tests. They never execute requests or purchase anything.
@@ -8564,7 +8879,7 @@ return module.exports;
       }), localeOverlay()
     ]);
     if (overlay) window.__fodderI18n = Object.assign(window.__fodderI18n || {}, { [overlay.lang]: overlay.dict });
-    let selected = source, patched = false;
+    let selected = source, patched = false, legacyPricePreview = false;
     try {
       const result = patchFodderBuyRun(source, fg5mParser);
       selected = result.source; patched = true;
@@ -8580,8 +8895,28 @@ return module.exports;
     // Leave the original hub route available if the navigation structure changes again.
     try { selected = patchFodderGalleryTab(selected, fg5mParser).source; }
     catch (error) { console.debug('[Fodder 收藏馆]', error.message); }
+    if (selected.includes('gallery.showMore')) {
+      try { selected = patchFodderScoreCandidates(selected, fg5mParser); }
+      catch (error) { console.warn('[Fodder 提升分数]', error.message); }
+    }
+    if (selected.includes('bulkList.fromLive')) {
+      try { selected = patchFodderMarketPreview(selected, fg5mParser); }
+      catch (error) {
+        console.warn('[Fodder 重新挂牌]', error.message);
+        legacyPricePreview = true;
+      }
+    }
+    if (patched) {
+      try { selected = patchFodderPurchaseListing(selected, fg5mParser); }
+      catch (error) { retry.listingUnavailable(error); console.warn('[Fodder 图鉴自动挂牌]', error.message); }
+    }
     // Execute the selected core ONCE. Never re-evaluate it after a runtime error.
     (0, eval)(selected);
+    if (legacyPricePreview) {
+      const labels = window.__fodderI18n;
+      if (labels?.zh) labels.zh['bulkList.fromLive'] = '匹配最低价（请先手动查价）';
+      if (labels?.en) labels.en['bulkList.fromLive'] = 'Match lowest (check prices first)';
+    }
     if (patched) retry.ready();
     if (window.__fodderLatestBridge) latest.ready();
     else if (!patched) latest.unavailable('原购买引擎未接入，请检查循环功能提示');
