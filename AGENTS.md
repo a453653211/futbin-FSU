@@ -5,10 +5,10 @@
 | 安装文件 | 职责 | 维护源码 |
 | --- | --- | --- |
 | `dist/Fodder.user.js` | 原收藏馆、最新三批卡、按数量购买与五分钟重试 | `src/fodder.user.js` |
-| `dist/FSU-smart-sbc.user.js` | FSU27.1 原功能与迁移的智能 SBC | `upstream/FSU27.1.user.js` + `src/sbc-*.js`、`src/dialog-compat.js`、`build.cjs` |
+| `dist/FUTTO-smart-sbc.user.js` | 最新公开 FUTTO、本项目的智能 SBC、整组补购与高价值移卡 | `src/futto-loader.js`、`src/futto-adapter.js`、`src/sbc-*.js`、`src/high-value-*.js`、`build.cjs` |
 | `dist/OAO.user.js` | EA / FUTBIN / FUT.GG / EASYSBC 翻译 | `src/oao.user.js` |
 
-版本配置以 `release.json` 为准。FSU 原版完整保留且校验 SHA-256；只在构建适配层打补丁，不直接修改原版或 `dist/`。Fodder 源码保留基线版本标记，构建从配置注入发布版本；OAO 原样复制。不要再维护旧的 26.09 安装包、独立市场模式或第四份长期启用脚本。
+版本配置以 `release.json` 为准。FUTTO 从作者公开接口取得最新正文，迁移适配层必须验证接口形状，更新接口失配时停止项目自动操作。安装项沿用原身份以保留锁卡和未确认记录。Fodder 源码保留基线版本标记，构建注入发布版本；OAO 原样复制。只维护三份安装文件。
 
 ## 修改与验证
 
@@ -18,7 +18,7 @@
 npm ci
 npm run build
 npm test
-node --check dist/FSU-smart-sbc.user.js
+node --check dist/FUTTO-smart-sbc.user.js
 node --check dist/Fodder.user.js
 node --check dist/OAO.user.js
 node --test test/build-distribution.test.cjs
@@ -32,7 +32,7 @@ npm run test:browser
 - Fodder 保留 v0.5.4 的收藏馆、新卡准确版本、普通／签名卡区分、每卡 1–20 张、合计最多 100 张、数量补齐、五分钟间隔、价格设置、原风险确认和停止规则；不借整理改变交易策略。其原生核心仍从 `fodder.gg` 加载，适配失败不能猜测新接口。
 - 智能 SBC 复用原约束求解器和复杂规则求解器，保留已放入球员、锁卡／主力／进化／租借保护、俱乐部／仓库、整组规划、缺卡补购及低评分替换优化。保存前通过 EA 条件校验，单关填充和整组保存不提交兑换。
 - 缺卡补购只针对完整且通过校验的方案：准确卡版本和数量、每次 EA 请求至少间隔五秒；单张超过 1,000 金币要在界面确认该笔报价。结果不明保留记录并停止，不盲目重买；保持账号／平台隔离、余额核对和浏览器实例锁。
-- Fodder 与智能 SBC 互斥；保留上游自动 SBC 等流程的冲突检查。加载／刷新不能自动启动个性化购买任务。
+- Fodder 与智能 SBC 互斥；保留 FUTTO 一键完成、填充、撤销、概念卡批买和移卡流程的冲突检查。加载／刷新不能自动启动个性化购买任务。
 - 真实购买、竞拍、SBC 兑换或出售球员需当前任务授权；历史测试预算不适用。
 
 ## 上游更新与清理

@@ -4,39 +4,39 @@ const fs=require('node:fs');
 const vm=require('node:vm');
 const path=require('node:path');
 const release=require('../release.json');
-const {version}=release.fsu;
+const {version}=release.futto;
 const {parse}=require('acorn');
-const {prepareFsu,sha256}=require('../build.cjs');
-const file=path.join(__dirname,'../dist/FSU-smart-sbc.user.js');
+const {prepareFutto,sha256}=require('../build.cjs');
+const file=path.join(__dirname,'../dist/FUTTO-smart-sbc.user.js');
 
 test('exactly three complete installers match the release config',()=>{
-    assert.deepEqual(fs.readdirSync(path.join(__dirname,'../dist')).sort(),['FSU-smart-sbc.user.js','Fodder.user.js','OAO.user.js']);
-    for(const key of ['fsu','fodder','oao']){
+    assert.deepEqual(fs.readdirSync(path.join(__dirname,'../dist')).sort(),['FUTTO-smart-sbc.user.js','Fodder.user.js','OAO.user.js']);
+    for(const key of ['futto','fodder','oao']){
         const c=release[key],data=fs.readFileSync(path.join(__dirname,'..',c.file),'utf8');
         assert.equal(data.match(/^\/\/ @version[ \t]+([^\r\n]+)/m)?.[1],c.version);
         assert.doesNotThrow(()=>new vm.Script(data));
         assert.match(data,/==UserScript==/);assert.match(data,/==\/UserScript==/);
     }
     const source=fs.readFileSync(file,'utf8');
+    const hosts = new Set([...source.matchAll(/^\/\/ @connect[ \t]+(\S+)/gm)].map(match => match[1]));
+    for (const host of ['fut.to', 'futbin.org', 'futbin.com', 'easysbc.io', 'fut.gg']) assert.ok(hosts.has(host), host);
     assert.match(source,/\.smartSbcGroup=/);assert.match(source,/\.smartSbcMarketAdapter=/);
     assert.match(source,/\.highValueOpen=/);assert.match(source,/\.highValueBaselines=/);
     assert.match(source,/fsu-high-value-sync/);
     assert.doesNotMatch(source,/FsuAutoBid|FsuMarketCatalog|FsuFutbinSource|mountAutoBid/);
-    assert.doesNotMatch(source,/^\/\/ @(downloadURL|updateURL)/m);
-    assert.equal(source.trimEnd().split(/\r?\n/).at(-1),'// FSU_INSTALL_COMPLETE_'+version.replace(/\./g,'_'));
-    assert.equal(sha256(fs.readFileSync(path.join(__dirname,'..',release.fsu.source))),release.fsu.sha256);
+    assert.match(source,/^\/\/ @updateURL\s+none/m);
+    assert.equal(source.trimEnd().split(/\r?\n/).at(-1),'// FUTTO_INSTALL_COMPLETE_'+version.replace(/\./g,'_'));
     assert.equal(sha256(fs.readFileSync(path.join(__dirname,'..',release.oao.file))),release.oao.sha256);
 });
-test('missing or repeated upstream anchors block the build',()=>{
-    const upstream=fs.readFileSync(path.join(__dirname,'..',release.fsu.source),'utf8');
-    for (const anchor of ['        //26.04 SBC初始化需求内容', "    'use strict';\r\n    !function",
-        '        UTTransferListViewController.prototype._renderView = function(...args) {\r\n            call.view.transfer.call(this, ...args);']) {
-        const actual = upstream.includes(anchor) ? anchor : anchor.replace(/\r\n/g, '\n');
-        assert.throws(()=>prepareFsu(upstream.replace(actual,'')),/exactly one/);
-        assert.throws(()=>prepareFsu(upstream+'\n'+actual),/exactly one/);
+test('strict build markers catch incomplete or repeated installation modules',()=>{
+    const loader=fs.readFileSync(path.join(__dirname,'..',release.futto.source),'utf8');
+    for (const marker of ['// @build:shared','// @build:futbin','// @build:adapter']) {
+        assert.throws(()=>prepareFutto(loader.replace(marker,'')),/exactly one/);
+        assert.throws(()=>prepareFutto(loader+'\n'+marker),/exactly one/);
     }
+    const adapter=fs.readFileSync(path.join(__dirname,'../src/futto-adapter.js'),'utf8');
+    assert.throws(()=>prepareFutto(loader,adapter.replace('// @build:tools','')),/exactly one/);
 });
-
 test('compressed SBC solver exports in the installer keep their behavior',async()=>{
     const source=fs.readFileSync(file,'utf8');
     const found={};

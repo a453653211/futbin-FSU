@@ -59,11 +59,10 @@ test('each confirmed copy uses its own fresh quote and cost, even for the same v
     assert.equal(s.calls.length, 2);
 });
 
-test('no listing on missing instance, ambiguous ID, wrong version, missing quote, stop or changed account', async () => {
+test('no listing on missing instance, ambiguous ID, wrong version, stop or changed account', async () => {
     for (const change of [
         s => { s.items = [s.items[0]]; }, s => { s.items = [s.item, s.item]; },
         s => { s.items = [{ ...s.item, definitionId:s.version + 1 }]; }, s => { s.item.tradable = false; },
-        s => { s.quote.complete = false; }, s => { s.quote.lowest = null; },
         s => { s.api.search = async () => { s.owner = 'console:13'; return s.quote; }; },
         s => { s.api.search = async () => { s.stopped = true; return s.quote; }; },
         s => { s.api.search = async () => { s.root.isConnected = false; return s.quote; }; }
@@ -72,6 +71,70 @@ test('no listing on missing instance, ambiguous ID, wrong version, missing quote
         assert.equal(await s.buy(session), false);
         assert.equal(s.calls.length, 0);
         assert.equal(session.active(), false);
+    }
+});
+
+test('an incomplete quote uses its observed price before a previous one and still applies the tax floor', async () => {
+    const s = scenario(), session = s.begin();
+    assert.equal(await s.buy(session), true);
+    const another = { ...s.item, id:32 };
+    s.items.push(another); s.quote = {lowest:9800, complete:false};
+    assert.equal(await s.buy(session, another), true);
+    assert.deepEqual(s.calls[1], [another, 9900, 10000, 10800]);
+    assert.match(s.output.textContent, /本次已见最低报价（兜底）/);
+});
+
+test('an empty quote or temporary search error can reuse a recent exact-version quote within the same task', async t => {
+    t.mock.timers.enable({apis:['Date']});
+    const s = scenario(), session = s.begin();
+    assert.equal(await s.buy(session), true);
+    const another = { ...s.item, id:32 }, third = { ...s.item, id:33 }, fourth = { ...s.item, id:34 };
+    s.items.push(another, third, fourth);
+    s.quote = {lowest:null, complete:true};
+    t.mock.timers.tick(5 * 60 * 1000);
+    assert.equal(await s.buy(session, another), true);
+    assert.deepEqual(s.calls[1], [another, 11750, 12000, 10800]);
+    assert.match(s.output.textContent, /同版本近期报价（兜底）/);
+    s.api.search = async () => { throw Object.assign(new Error('market search failed'), {code:503}); };
+    assert.equal(await s.buy(session, third), true);
+    assert.deepEqual(s.calls[2], [third, 11750, 12000, 10800]);
+    t.mock.timers.tick(5 * 60 * 1000 + 1);
+    assert.equal(await s.buy(session, fourth), true);
+    assert.equal(s.calls.length, 3, 'reusing a quote must not extend its lifetime');
+    assert.match(s.output.textContent, /1 张留在未分配区.*查询失败/);
+});
+
+test('without an applicable quote the card stays unassigned and later cards can still be listed', async () => {
+    const s = scenario(), session = s.begin();
+    s.api.search = async () => { throw Object.assign(new Error('timeout'), {timeout:true}); };
+    assert.equal(await s.buy(session), true);
+    assert.equal(s.calls.length, 0);
+    assert.match(s.output.textContent, /1 张留在未分配区.*查价超时/);
+
+    const another = { ...s.item, id:32 }, otherVersion = { ...s.item, id:33, definitionId:s.version + 1 };
+    s.items.push(another, otherVersion);
+    s.api.search = async id => ({lowest:id === s.version ? 12000 : null, complete:true});
+    assert.equal(await s.buy(session, another), true);
+    assert.equal(await session.afterBought({resourceId:otherVersion.definitionId, name:'Other version'},
+        otherVersion, 9500, () => false), true);
+    assert.equal(s.calls.length, 1, 'a different card version cannot use the cached quote');
+    assert.match(s.output.textContent, /已挂出 1 张.*2 张留在未分配区.*Other version/);
+    assert.equal(session.active(), true);
+});
+
+test('market throttling or denied access still stops, even with an earlier quote', async () => {
+    for (const error of [
+        Object.assign(new Error('throttled'), {throttled:true, code:512}),
+        Object.assign(new Error('market search failed'), {code:401})
+    ]) {
+        const s = scenario(), session = s.begin();
+        assert.equal(await s.buy(session), true);
+        const another = { ...s.item, id:32 };
+        s.items.push(another);
+        s.api.search = async () => { throw error; };
+        assert.equal(await s.buy(session, another), false);
+        assert.equal(session.active(), false);
+        assert.equal(s.calls.length, 1);
     }
 });
 

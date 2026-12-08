@@ -120,7 +120,7 @@ test('default scope includes tradable major-league cards excluded by FSU default
 });
 test('legacy scope remains available and explains exactly what was excluded',async()=>{
     const f=fixture({legacyFilters:true});await fill(f);assert.equal(f.calls.save,0);
-    assert.match(f.calls.popups[0][1],/FSU 联赛排除：排除 3 张/);
+    assert.match(f.calls.popups[0][1],/排除指定联赛：排除 3 张/);
 });
 test('uses freshly loaded inventory even if repository cache is empty',async()=>{
     const f=fixture({staleCache:true});await fill(f);assert.equal(f.calls.save,1);

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OAO-FCUT模式翻译插件
 // @namespace    https://github.com/
-// @version      27.0.1
+// @version      27.0.2
 // @description  中文翻译Futbin、Futgg、EASYSBC网站的英文信息，包括球员信息、进化名称等
 // @author       我要欧啊欧
 // @match        https://www.fut.gg/*
@@ -10407,11 +10407,9 @@ function showMessage(message, type = 'info') {
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', () => {
         setTimeout(setupApplyButtonListener, 3000);
-        setTimeout(addSavePlayerHint, 3000);
       });
     } else {
       setTimeout(setupApplyButtonListener, 3000);
-      setTimeout(addSavePlayerHint, 3000);
     }
 
     return observer;

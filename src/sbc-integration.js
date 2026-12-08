@@ -1,79 +1,12 @@
-/* Runs inside FSU's futweb closure. Uses its existing EA entities and exclusion settings. */
-
-// Cards can change without viewDidAppear (smart fill, group save or manual replacement).
-// Keep FSU's own quote/cache and precious-card styling; request only newly visible versions.
-if (typeof UTPlayerItemView !== 'undefined') {
-    const renderItem = UTPlayerItemView.prototype.renderItem;
-    const renders = new WeakMap(), queued = new Map(), pending = new Map();
-    let timer;
-    GM_addStyle(`
-        .ut-squad-pitch-view.sbc .ut-squad-slot-view:has(.fsu-PriceBar.fsu-price-ready) .fodder-gg-item-price,
-        .ut-squad-slot-dock-view.sbc .ut-squad-slot-view:has(.fsu-PriceBar.fsu-price-ready) .fodder-gg-item-price,
-        .ut-squad-slot-dock-view.sbc .player:has(> .fsu-PriceBar.fsu-price-ready) > .fodder-gg-item-price {
-            display: none !important;
-        }
-    `);
-    const flush = () => {
-        timer = null;
-        const batch = Array.from(queued.values()); queued.clear();
-        const job = Promise.resolve().then(() => events.loadPlayerInfo(batch.map(entry => entry.player)))
-            .catch(error => console.warn('[FSU SBC 价格]', error));
-        for (const entry of batch) pending.set(entry.player.definitionId, job);
-        job.then(() => {
-            for (const entry of batch) {
-                pending.delete(entry.player.definitionId);
-                entry.paint.forEach(paint => paint());
-            }
-        });
-    };
-    UTPlayerItemView.prototype.renderItem = function (player, ...args) {
-        const token = {}; renders.set(this, token);
-        const result = renderItem.call(this, player, ...args);
-        const root = this.__root;
-        if (!player?.isValid() || !player.isPlayer() || !root) return result;
-        // The upstream renderer creates its card extras in a 10 ms task. Run after it.
-        setTimeout(() => {
-            const current = () => renders.get(this) === token && this.__root === root && root.isConnected &&
-                !!root.closest('.ut-squad-pitch-view.sbc, .ut-squad-slot-dock-view.sbc') &&
-                Number(root.querySelector('span[p-id]')?.getAttribute('p-id')) === Number(player.id || player.definitionId);
-            if (!current()) return;
-            const paint = () => {
-                if (!current() || !info.set.card_price) return;
-                const bar = this._fsu?.price, item = this._fsu?.priceItem;
-                if (!bar || !item) return;
-                // A reused view may retain a price node outside the current card root.
-                root.prepend(bar);
-                root.querySelectorAll('.fsu-PriceBar').forEach(node => { if (node !== bar) node.remove(); });
-                const cached = events.getCachePrice(player.definitionId, 3);
-                const price = events.getCachePrice(player.definitionId, 1);
-                const ready = cached && (price.num > 0 || price.type !== 0);
-                bar.classList.toggle('fsu-price-ready', ready);
-                item.setAttribute('data-show', ready ? '1' : '0');
-                if (!cached) return;
-                item.querySelector('.fsu-PriceValue').textContent = price.text;
-                const type = item.querySelector('.fsu-PriceType');
-                type.textContent = info.priceType[price.type];
-                type.setAttribute('data-content', info.priceType[price.type]);
-                item.classList.toggle('precious', ready && events.isPrecious(player.rating, player.rareflag, price.num, price.type));
-            };
-            paint();
-            if (!info.set.card_price || events.getCachePrice(player.definitionId, 3)) return;
-            const running = pending.get(player.definitionId);
-            if (running) { running.then(paint); return; }
-            const entry = queued.get(player.definitionId) || { player, paint: [] };
-            entry.paint.push(paint); queued.set(player.definitionId, entry);
-            if (!timer) timer = setTimeout(flush, 0);
-        }, 10);
-        return result;
-    };
-}
+/* Shared smart SBC workflow and EA reads. */
 
 events.smartSbcCheckIdle = (allowHighValue = false) => {
+    events.checkUpstream?.();
     const page = typeof unsafeWindow === 'undefined' ? {} : unsafeWindow;
     const retry = page.__fodderGalleryRetry5m?.status();
     if ((!allowHighValue && info.run.highValue) || info.run.template || info.run.losauction || info.run.bulkbuy || info.run.openPacks || info.autoSbc?.running || info.packSbcLoop?.running ||
         page.__fodder?.gallery?.run?.running || page.__fodderLatestCards?.status().running || (retry && retry.phase !== 'idle'))
-        throw new Error('其他 FSU / Fodder / 高价值卡任务正在运行，请先停止后再继续。');
+        throw new Error('其他 FUTTO / Fodder / 高价值卡任务正在运行，请先停止后再继续。');
 };
 events.smartSbcObserve = (observable) => new Promise((resolve, reject) => {
     const observer = {};
@@ -138,10 +71,10 @@ events.smartSbcInventory = async (check, request = create => events.smartSbcObse
 
 events.smartSbcLegacyFilters = () => GM_getValue('smartSbcLegacyFilters', false) === true;
 events.smartSbcScopeText = () => events.smartSbcLegacyFilters()
-    ? '选人范围：沿用 FSU 筛选' : '选人范围：全部联赛（含可交易）';
+    ? '选人范围：沿用原筛选' : '选人范围：全部联赛（含可交易）';
 
-events.smartSbcCandidates = inventory => {
-    const criteria = events.ignorePlayerToCriteria({ lock: false });
+events.smartSbcCandidates = (inventory, challenge) => {
+    const criteria = events.ignorePlayerToCriteria({ lock: false }, challenge);
     criteria.upgrades = null;
     delete criteria.firststorage;
     // FSU's defaults exclude the five major leagues and every tradable card.
@@ -154,7 +87,7 @@ events.smartSbcCandidates = inventory => {
     if (!Number.isFinite(cap)) throw new Error('无法读取排除设置中的最高评分。');
     criteria.LTrating = cap;
     const names = { lock: '锁定球员', removeSquad: '主力阵容', LTrating: `能力值高于 ${cap}`,
-        rareflag: '未允许的特殊卡种', upgrades: '进化卡保护', NEleagueId: 'FSU 联赛排除', tradable: 'FSU 排除可交易' };
+        rareflag: '未允许的特殊卡种', upgrades: '进化卡保护', NEleagueId: '排除指定联赛', tradable: '排除可交易卡' };
     let candidates = events.getItemBy(2, {}, undefined, inventory).filter(p => p.id && p.databaseId && !p.concept);
     const exclusions = [{ label: '租借／限用／进化中／无效卡', count: inventory.length - candidates.length }];
     // Count removals at each real filter stage instead of guessing from raw fields.
@@ -206,7 +139,7 @@ events.smartSbcFill = async (controller, button) => {
             throw new Error('页面或阵容已改变，本次填充已取消。');
     };
     const notify = (text, ok = false) => services.Notification.queue([text, ok ? UINotificationType.POSITIVE : UINotificationType.NEGATIVE]);
-    let saving = false, loader = false;
+    let saving = false;
     try {
         if (challenge.eligibilityOperation !== SBCEligibilityOperation.AND)
             throw new Error('暂不支持“任一条件成立”的挑战，原阵容未改动。');
@@ -239,7 +172,7 @@ events.smartSbcFill = async (controller, button) => {
                 fixed.push(item);
             } else empty.push(index);
         }
-        const candidates = events.smartSbcCandidates(inventory);
+        const candidates = events.smartSbcCandidates(inventory, challenge);
         const players = candidates.players.filter(p => !activeIds.has(String(p.id)));
         const exclusions = candidates.exclusions.concat({label:'当前主力／替补／储备',count:candidates.players.length-players.length});
         const dupIds = new Set(repositories.Item.getUnassignedItems().map(p => p.duplicateId));
@@ -274,8 +207,8 @@ events.smartSbcFill = async (controller, button) => {
         if (!additions.length) { notify('当前阵容已满足条件，可检查后提交。', true); return; }
         check();
         button.setText('保存阵容…');
-        events.showLoader();
-        loader = true;
+
+
         info.base.savesquad = true;
         saving = true;
         squad.setPlayers(proposed, true);
@@ -283,7 +216,7 @@ events.smartSbcFill = async (controller, button) => {
         // Saving a squad is reversible. Never invoke submitChallenge or exchange here.
         info.base.savesquad = false;
         saving = false;
-        events.saveOldSquad(squad, false);
+
         challenge.onDataChange.notify({ squad });
         notify(`已填入 ${additions.length} 人并通过 EA 条件校验${searchState?.optimal ? '，完成评分优化' : '；搜索提前结束，未证明评分最低'}。请检查阵容后手动提交。`, true);
     } catch (error) {
@@ -292,10 +225,10 @@ events.smartSbcFill = async (controller, button) => {
             info.base.savesquad = false;
             challenge.onDataChange.notify({ squad });
         }
-        console.warn('[FSU 智能 SBC]', error);
+        console.warn('[FUTTO 智能 SBC]', error);
         notify(error.message || '智能填充失败，未提交 SBC。');
     } finally {
-        if (loader) events.hideLoader();
+
         info.run.smartSbc = false;
         button.setText('智能填充（按任务条件）');
         button.setInteractionState(true);

@@ -1,4 +1,4 @@
-/* Inside FSU's futweb closure. No listing, buying, bidding, discarding or SBC submission. */
+/* Runs on the EA Web App. No listing, buying, bidding, discarding or SBC submission. */
 events.highValueScope = () => {
     const persona = services.User.getUser()?.getSelectedPersona?.();
     const platform = persona?.isPC || [GameSku.PC, GameSku.STEAM].includes(persona?.sku) ? 'pc'
@@ -51,7 +51,7 @@ events.highValueBaselines = async (platform, signal) => {
         let saved;
         try { saved = JSON.parse(GM_getValue(FsuHighValue.snapshotKey, 'null')); } catch { /* invalid cache is unavailable */ }
         if (FsuHighValue.fresh(saved, platform)) return { ...saved, manual: true };
-        throw new Error(`${error.message} 请打开 FUTBIN 页面完成验证，点击“同步最低价到 FSU”后返回 EA 再点一键添加。`);
+        throw new Error(`${error.message} 请打开 FUTBIN 页面完成验证，点击“同步最低价到 FUTTO”后返回 EA 再点一键添加。`);
     }
 };
 events.highValuePrices = (platform, check, { items = [], signal, onProgress = () => {} } = {}) => {

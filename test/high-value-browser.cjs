@@ -18,6 +18,7 @@ function publicBody(url) {
 }
 async function run(page) {
     await page.clock.install();
+    await page.addStyleTag({content: '.ut-section-header-view .title {flex:1;overflow:hidden;white-space:nowrap}'});
     const parser = await page.evaluate(({ core, html }) => {
         const h = new Function(core + ';return FsuHighValue;')();
         const doc = new DOMParser().parseFromString(html, 'text/html');
@@ -40,7 +41,6 @@ async function run(page) {
             const response = data => ({ observe(owner, cb) { cb(this, { success: true, ...data }); }, unobserve() {} });
             window.__hvOriginalUserGet ||= services.User.getUser; services.User.getUser = __hvOriginalUserGet;
             window.__hv = { mode, moves: [], reads: [], transfers: [], capacity: mode === 'full' ? 0 : mode === 'partial-full' ? 1 : 20, stats: 0, squadReads: 0, squadIds: [] };
-            info.base.year = 27; info.base.platform = 'pc';
             info.lock = [107];
             window.__inventory = [mockPlayer(101, { rating: 83 }), mockPlayer(102, { rating: 83 }), mockPlayer(103, { rating: 83, untradeableCount: 1 }),
                 mockPlayer(104, { rating: 70 }), mockPlayer(105, { rating: 70 }), mockPlayer(106, { definitionId: 1000106, rating: 83 }),
@@ -62,7 +62,7 @@ async function run(page) {
             services.Club.search = c => {
                 __hv.reads.push(Date.now());
                 if (__hv.mode === 'account') { const get = __hvOriginalUserGet; services.User.getUser = () => ({ ...get(), getSelectedPersona: () => ({ ...get().getSelectedPersona(), id: 99 }) }); }
-                if (__hv.mode === 'platform') info.base.platform = 'ps';
+                if (__hv.mode === 'platform') { const get = __hvOriginalUserGet; services.User.getUser = () => ({ ...get(), getSelectedPersona: () => ({ id:12, sku:'ps27', isPlaystation:true }) }); }
                 return response({ response: { items: __inventory.slice(c.offset, c.offset + 3), retrievedAll: c.offset + 3 >= __inventory.length } });
             };
             services.Item.requestTransferItems = () => { __hv.reads.push(Date.now()); return response({ response: { items: __hv.transfers } }); };
@@ -106,8 +106,11 @@ async function run(page) {
             const renderHeader = () => {
                 const header = document.createElement('header'); header.className = 'ut-section-header-view';
                 header.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;padding:16px;box-sizing:border-box;gap:4px;';
-                const title = document.createElement('h2'); title.textContent = '可用球员'; title.style.cssText = 'flex:1;overflow:hidden;white-space:nowrap;'; header.append(title);
+                const title = document.createElement('h2'); title.textContent = 'Available Items'; title.className = 'title'; header.append(title);
                 const add = new UTStandardButtonControl(); add.setText('添加球员'); header.append(add.getRootElement());
+                for (const text of ['List items (8)', 'Send non-duplicates to Club']) {
+                    const action = document.createElement('button'); action.textContent = text; header.append(action);
+                }
                 window.__hv.addPlayer = 0; add.getRootElement().onclick = () => { __hv.addPlayer++; };
                 transferRoot.replaceChildren(header);
                 sections = { unsold: { listRows: [] }, available: { listRows: [], _header: { _actionButton: add, getRootElement: () => header } } };
@@ -124,6 +127,7 @@ async function run(page) {
             await page.setViewportSize({ width, height: 1000 });
             const bounds = await page.locator('.fsu-high-value-open').boundingBox();
             assert.ok(bounds.width > 0 && bounds.x >= 0 && bounds.x + bounds.width <= width);
+            assert.ok(await page.locator('#hv-transfer-fixture .title').evaluate(t => t.clientWidth >= t.scrollWidth));
         }
         assert.equal(await page.evaluate(() => __hv.reads.length + __hv.moves.length), 0);
         if (!start) return;
@@ -133,7 +137,7 @@ async function run(page) {
             catch (error) { return /高价值卡/.test(error.message); }
         }), true);
         const saves = await page.evaluate(() => __eaCalls.saves);
-        await page.evaluate(() => events.smartSbcFill(__sbcController, __sbcController._fsu.smartSbcBtn));
+        await page.evaluate(() => events.smartSbcFill(__sbcController, __sbcButton));
         assert.equal(await page.evaluate(() => __eaCalls.saves), saves);
         await settle();
     };
@@ -148,8 +152,9 @@ async function run(page) {
         await page.setViewportSize({ width, height });
         const bounds = await page.locator('#fsu-high-value').boundingBox();
         assert.ok(bounds.x >= 0 && bounds.width <= width && bounds.height <= height * 0.36);
+        assert.equal(await page.locator('#oaevo-sidebar-panel').isVisible(), false);
+        await page.locator('#fsu-high-value').getByRole('button', { name: '关闭', exact: true }).click({ trial: true });
     }
-    await page.screenshot({ path: require('node:path').join(__dirname, '../.gstack/high-value-browser.png') });
     const moved = await page.evaluate(() => ({ moves: __hv.moves, intent: __hv.intent, squadIds: __hv.squadIds }));
     assert.deepEqual(moved.moves.map(row => row.id).sort(), [101, 104, 106]);
     assert.ok(moved.moves.some(row => row.def === 1000106)); assert.ok(moved.intent.id);
@@ -302,10 +307,10 @@ async function run(page) {
         await syncPage.clock.install({ time: await page.evaluate(() => Date.now()) });
         await syncPage.addScriptTag({ path: require.resolve('lodash/lodash.js') });
         await syncPage.evaluate(() => { window.unsafeWindow = window; window.GM_setValue = (key, value) => { window.__snapshot = value; }; });
-        const installer = require('./helpers.cjs').read(require('../release.json').fsu.file);
+        const installer = require('./helpers.cjs').read(require('../release.json').futto.file);
         await syncPage.addScriptTag({ content: installer }); await syncPage.addScriptTag({ content: installer });
         assert.equal(await syncPage.locator('#fsu-high-value-sync').count(), 1);
-        await syncPage.getByRole('button', { name: '同步最低价到 FSU', exact: true }).click();
+        await syncPage.getByRole('button', { name: '同步最低价到 FUTTO', exact: true }).click();
         const snapshot = await syncPage.evaluate(() => __snapshot);
         await page.evaluate(snapshot => {
             GM_setValue('fsuHighValueBaselines.v1', snapshot);
@@ -318,7 +323,7 @@ async function run(page) {
         assert.equal(await page.evaluate(() => __hv.moves.length), 3);
         await page.clock.fastForward(900001);
         await page.getByRole('button', { name: '一键添加高价值球员', exact: true }).click(); await settle();
-        assert.match(await status.innerText(), /同步最低价到 FSU/);
+        assert.match(await status.innerText(), /同步最低价到 FUTTO/);
         assert.equal(await page.evaluate(() => __hv.moves.length), 3);
         await page.evaluate(() => { GM_xmlhttpRequest = __hvOriginalGet; });
         console.log('PASS PC/console coin-only parser, blocked page rejection, full-installer manual FUTBIN sync, duplicate guard, fallback and expiry');

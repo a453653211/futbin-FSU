@@ -1,17 +1,35 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const path = require('node:path');
 const { chromium } = require('playwright');
-const { read, root } = require('./helpers.cjs');
+const { read } = require('./helpers.cjs');
 const installEaMocks = require('./fixtures/ea-browser.js');
 const release = require('../release.json');
 const highValue = require('./high-value-browser.cjs');
 const galleryBuying = require('./fodder-gallery-browser.cjs');
 const eaURL = 'https://www.ea.com/ea-sports-fc/ultimate-team/web-app/';
-const fsu = read(release.fsu.file), fodder = read(release.fodder.file), oao = read(release.oao.file);
+const futto = read(release.futto.file), fodder = read(release.fodder.file), oao = read(release.oao.file);
 const prototypes = {};
-for (const m of fsu.matchAll(/\b([A-Za-z_$][\w$]*)\.prototype\.([A-Za-z_$][\w$]*)/g)) (prototypes[m[1]] ||= []).push(m[2]);
-for (const m of fsu.matchAll(/\bnew ((?:UT|EA|FC)[\w$]+)\b/g)) prototypes[m[1]] ||= [];
+for (const m of futto.matchAll(/\b([A-Za-z_$][\w$]*)\.prototype\.([A-Za-z_$][\w$]*)/g)) (prototypes[m[1]] ||= []).push(m[2]);
+for (const m of futto.matchAll(/\bnew ((?:UT|EA|FC)[\w$]+)\b/g)) prototypes[m[1]] ||= [];
+const testedUpstream = release.futto.checkedUpstream;
+const bundleUrl = 'https://api.fut.to/futweb_tools/' + testedUpstream + '/bundle.js';
+const futtoBundle = process.env.FC27_FUTTO_BUNDLE_PATH ?
+    fs.readFileSync(process.env.FC27_FUTTO_BUNDLE_PATH, 'utf8') : read('test/fixtures/futto-bundle.js');
+for (const m of futtoBundle.matchAll(/hookPrototype\((\w+),\s*"(\w+)"/g)) (prototypes[m[1]] ||= []).push(m[2]);
+Object.assign(prototypes, {UTAcademyHubView: ['generateSlot'], UTAcademyHubViewController: ['onRequestHubDataComplete']});
+prototypes.UTSBCSquadDetailPanelViewController ??= ['initWithSBCSet'];
+prototypes.UTSBCSquadOverviewViewController ??= ['initWithSBCSet'];
+prototypes.UTTransferListViewController ??= ['_renderView'];
+prototypes.UTPlayerItemView ??= ['renderItem'];
+prototypes.UTSBCService ??= ['saveChallenge', 'submitChallenge'];
+prototypes.UTSBCCategoryDTO ??= [];
+prototypes.UTClubHubView ??= ['clearTileContent'];
+prototypes.UTItemPlayerCanvasView ??= [];
+if (prototypes.UTOneClickSBCWorkAreaViewController)
+    prototypes.UTOneClickSBCWorkAreaViewController.push('_eItemDragSelected','_eItemSelected');
+const instrumentedFutto = futto.replace(/\binfo=\{run:/, 'info=window.info={run:')
+    .replace(/\bevents=\{notice/, 'events=window.events={notice')
+    .replace(/const buttons=new WeakMap/, 'const buttons=window.__testSbcButtons=new WeakMap');
 const listHTML = Array.from({ length: 5 }, (_, i) => `<a href="/27/totw/Batch${i}">EA FC 27 Batch ${i} Created: October ${16 - i}, 2026</a>`).join('');
 const teamHTML = slug => `<h1>EA FC 27 ${slug}</h1><table>${Array.from({ length: 30 }, (_, i) => `<tr><td>87</td><td><a href="/27/player/${i + 100}/player-${i}">Player ${i}</a></td></tr>`).join('')}</table>`;
 function publicBody(url, refreshed = false) {
@@ -274,19 +292,38 @@ async function checkLatestGalleryList(page) {
 async function bootScripts(page) {
     await page.addScriptTag({ path: require.resolve('lodash/lodash.js') });
     await page.evaluate(installEaMocks, prototypes);
-    await page.evaluate(() => {
+    await page.evaluate(({bundleUrl, version, bundle, names}) => {
+        for (const name of names) {
+            const ctor = window[name];
+            if (ctor?.name === 'C' && ctor.prototype.constructor === ctor)
+                Object.defineProperty(ctor, 'name', { value: name });
+        }
+        EAView.prototype.dealloc ||= function () {};
+        const sbc = services.SBC;
+        Object.assign(UTSBCService.prototype, sbc);
+        services.SBC = new UTSBCService();
         window.GM_xmlhttpRequest = options => {
-            fetch('/public?url=' + encodeURIComponent(options.url)).then(r => r.text()).then(text =>
-                options.onload?.({ status: 200, responseText: text, finalUrl: options.url })).catch(error => options.onerror?.(error));
+            const reply = (text, status = 200) => options.onload?.({status, responseText:text, finalUrl:options.url});
+            const url = new URL(options.url);
+            if (url.hostname === 'api.fut.to') queueMicrotask(() => {
+                if (url.pathname.endsWith('/version.json')) reply(JSON.stringify({version, codeUrl:bundleUrl}));
+                else if (url.origin + url.pathname === bundleUrl) reply(bundle);
+                else reply('', 404);
+            });
+            else fetch('/public?url=' + encodeURIComponent(options.url)).then(r => r.text()).then(reply).catch(error => options.onerror?.(error));
             return { abort() {} };
         };
-    });
-    await page.addScriptTag({ content: fsu });
+    }, {bundleUrl, version:testedUpstream, bundle:futtoBundle, names:Object.keys(prototypes)});
+    await page.addScriptTag({ content: instrumentedFutto });
+    await page.waitForFunction(() => ['unavailable','ready'].includes(window.__fc27FuttoRelease?.status));
+    assert.equal(await page.evaluate(() => __fc27FuttoRelease.status), 'ready',
+        await page.evaluate(() => JSON.stringify(__fc27FuttoRelease)));
     assert.equal(await page.evaluate(() => !!window.events?.smartSbcFill), true);
     await page.addScriptTag({ content: oao });
     await page.addScriptTag({ content: fodder });
     await page.waitForFunction(() => window.__fodderLatestCards?.status().ready, null, { timeout: 10000 });
 }
+
 async function checkGallerySidebar(browser) {
     const page = await browser.newPage();
     try {
@@ -503,6 +540,7 @@ async function main() {
             await require('./fodder-market-browser.cjs')(browser, fodder, core);
             await checkNativeScoreRanking(browser, core);
         }
+
         await checkGallerySidebar(browser);
         const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
         let goldRefreshed = false;
@@ -519,30 +557,8 @@ async function main() {
         assert.equal(await page.evaluate(() => __fodderLatestCards.status().galleryReady), true);
         assert.deepEqual(errors, []);
         assert.equal(await page.evaluate(() => window.__eaCalls.buys + window.__eaCalls.saves + window.__eaCalls.submits), 0);
-        console.log('PASS full FSU + OAO + Fodder startup; no automatic saves, purchases or submits');
+        console.log('PASS full FUTTO + OAO + Fodder startup; no automatic saves, purchases or submits');
         await checkScoreRanking(page);
-        const academy = await page.evaluate(() => {
-            const view = new UTAcademyHubView();
-            const slot = { id: 1, name: 'Paid evolution', status: AcademySlotState.NOT_STARTED, coins: 500, points: 50 };
-            const label = (slot, currencies) => view.generateSlot(slot, currencies).getRootElement().textContent;
-            const labels = [
-                label(slot, { coinsEnabled: true, pointsEnabled: false }),
-                label(slot, { coinsEnabled: false, pointsEnabled: true }),
-                label(slot, { coinsEnabled: false, pointsEnabled: false }),
-                label({ ...slot, coins: 0, points: 0, name: 'Free evolution' })
-            ];
-            const controller = new UTAcademyHubViewController();
-            let unobserved = 0;
-            const request = { unobserve(owner) { if (owner === controller) unobserved++; } };
-            const failed = { success: false, status: 503 };
-            const loaded = { success: true, data: { slots: [{ id: 2, endTime: 30 }, { id: 3, endTime: 10 }] } };
-            const errorHandled = controller.onRequestHubDataComplete(request, failed) === failed;
-            controller.onRequestHubDataComplete(request, loaded);
-            return { labels, errorHandled, unobserved, order: loaded.data.slots.map(s => s.id) };
-        });
-        assert.deepEqual(academy, { labels: ['Paid evolution 500 coins', 'Paid evolution 50 points',
-            'Paid evolution', 'Free evolution'], errorHandled: true, unobserved: 2, order: [3, 2] });
-        console.log('PASS Evolutions currency options, free tiles, slot ordering and native failure handling');
         await page.waitForFunction(() => __fodderLatestCards.status().entryVisible);
         // The live core now exposes three Gallery tabs; Complete Sets is no longer a top tab.
         await page.evaluate(() => {
@@ -588,10 +604,12 @@ async function main() {
             window.__inventory = [mockPlayer(1), mockPlayer(2, { loans: 5 }), mockPlayer(3, { upgrades: {} }), mockPlayer(4), mockPlayer(5),
                 mockPlayer(6, { rating: 90 }), mockPlayer(7, { rareflag: 20 }), mockPlayer(8, { isEnrolledInAcademy: () => true }),
                 mockPlayer(9, { endTime: 999999 }), mockPlayer(10)];
-            const squad = mockSquad([mockPlayer(11)]);
+            const squad = new UTSquadEntity(); squad.setPlayers(mockSquad([mockPlayer(11)]).getPlayers().map(slot => slot.getItem()));
             const req = { keys: () => [1], getFirstKey: () => 1, getFirstValue: () => 78, getValue: () => [78], count: 2, scope: 1, buildString: () => '>=78' };
-            const challenge = { id: 25, setId: 7, name: 'Offline challenge', eligibilityOperation: 0, eligibilityRequirements: [req], squad,
-                onDataChange: { notify() {} } };
+            const challenge = new UTSBCChallengeEntity({ id:25, setId:7, name:'Offline challenge', eligibilityOperation:0, requirements:[req],
+                onDataChange:{notify(){}}, fillMode:2, isCompleted:()=>false });
+            challenge.squad = squad;
+            squad.getPlayer = squad.getSlot;
             const controller = new UTSBCSquadOverviewViewController();
             window._appMain = { _rootViewController: { currentController: { currentController: { currentController: controller } } } };
             controller._challenge = challenge; controller._squad = squad;
@@ -601,130 +619,65 @@ async function main() {
             const view = { _btnExchange: new UTStandardButtonControl(), _btnSquadBuilder: new UTStandardButtonControl(),
                 _challengeDetails: { getRootElement: () => host, _groupRewardList: { getRootElement: () => host } } };
             view._btnExchange.setText('EA exchange'); host.append(view._btnExchange.getRootElement());
-            detail._view = view; detail.initWithSBCSet();
-            window.__sbcController = controller;
+            detail._view = view; detail[fto.key] = {}; detail.initWithSBCSet(); detail.initWithSBCSet();
+            window.__sbcController = detail; window.__sbcButton = __testSbcButtons.get(detail).at(-1);
         });
         assert.equal(await page.getByRole('button', { name: '智能填充（按任务条件）', exact: true }).count(), 1);
         assert.equal(await page.getByRole('button', { name: '整组规划 / 缺卡补购', exact: true }).count(), 1);
+        const sidebar = page.locator('#oaevo-sidebar-panel');
+        const planner = page.getByRole('button', { name: '整组规划 / 缺卡补购', exact: true });
+        await sidebar.waitFor({ state: 'visible' });
+        await page.evaluate(() => GM_setValue('oaevo_mobile_expanded', 'true'));
+        await page.setViewportSize({ width: 390, height: 844 });
+        await planner.click();
+        const closePlan = page.getByRole('button', { name: '停止 / 关闭', exact: true });
+        await closePlan.waitFor();
+        assert.equal(await closePlan.evaluate(b => getComputedStyle(b).color), 'rgb(245, 247, 250)');
+        assert.equal(await closePlan.evaluate(b => getComputedStyle(b).backgroundColor), 'rgb(52, 68, 86)');
+        assert.equal(await sidebar.isVisible(), false, 'the translator must yield the narrow screen to the active plan');
+        await page.getByRole('button', { name: '核对上次补购' }).click({ trial: true });
+        await closePlan.click();
+        await sidebar.waitFor({ state: 'visible' });
+        await page.waitForFunction(() => !window.__fc27Tasks.busy);
+        await page.setViewportSize({ width: 1440, height: 1000 });
+        console.log('PASS narrow planner buttons accept clicks with OAO expanded, and closing restores the sidebar');
         await page.getByRole('button', { name: '智能填充（按任务条件）', exact: true }).click();
         await page.waitForFunction(() => !info.run.smartSbc);
         const outcome = await page.evaluate(() => ({ ...__eaCalls, ids: __sbcController._challenge.squad.getPlayers().slice(0, 2).map(s => s.item.id) }));
         assert.equal(outcome.saves, 1, JSON.stringify(outcome)); assert.equal(outcome.submits, 0); assert.equal(outcome.buys, 0);
         assert.deepEqual(outcome.ids, [11, 4], 'keep the placed player; reject lock, loan, evolution, active squad, high rating and special cards');
-        console.log('PASS actual FSU27.1 challenge hooks, unique buttons, real filters and smart-fill save without submit');
-        // Exercise the real FSU card renderer after a squad change, without re-entering SBC.
-        await page.evaluate(() => {
-            repositories.Item.unassigned = new Map();
-            repositories.Item.storage = new Map();
-            __sbcController.className = 'UTSBCSquadOverviewViewController';
-            const clubValues = repositories.Item.club.items.values;
-            repositories.Item.club.items.values = () => __inventory;
-            info.academy = [];
-            Object.assign(info.set, { card_price: true, card_meta: false });
-            const bodyType = events.getPlayerBodyType;
-            events.getPlayerBodyType = () => null;
+        console.log('PASS FUTTO challenge hooks, unique buttons, retained filters and smart-fill save without submit');
+        assert.equal(await page.getByRole('button', {name:/^(FUTTO )?Smart Fill$/}).count(), 0);
+        const quote = await page.evaluate(async () => {
             const host = document.createElement('div');
-            host.className = 'ut-squad-pitch-view sbc'; host.id = 'sbc-price-regression';
-            document.body.append(host);
-            const palette = { getExpColorMap: () => ({ name: { r: 255, g: 255, b: 255 },
-                background: { r: 0, g: 0, b: 0 }, dividers: { r: 255, g: 255, b: 255 } }) };
-            const player = id => mockPlayer(id, { type: 'player', isLeftFoot: () => false,
-                getSkillMoves: () => 3, getWeakFoot: () => 3, isGK: () => false });
-            const mount = (id, index, cached = false) => {
-                const p = player(id), slot = document.createElement('div');
-                slot.className = 'ut-squad-slot-view'; slot.setAttribute('index', index);
-                host.append(slot);
-                const v = new UTPlayerItemView(); v.__root = document.createElement('div');
-                v.__root.className = 'small player item'; slot.append(v.__root);
-                // Fodder's real remote core owns this separate badge and may add it late.
-                const badge = document.createElement('div'); badge.className = 'fodder-gg-item-price';
-                badge.textContent = '1,000'; slot.append(badge);
-                if (cached) info.roster.data[id] = { n: 850, y: 0 };
-                else delete info.roster.data[id];
-                v.renderItem(p, palette);
-                return { v, p, slot, badge };
-            };
-            window.__priceRegression = { mount, player, palette, host, bodyType, clubValues,
-                originalLoad: events.loadPlayerInfo, originalPrice: events.getPriceForUrl, batches: [], pending: [] };
-            events.getPriceForUrl = ids => new Promise(resolve => {
-                __priceRegression.batches.push(ids);
-                __priceRegression.pending.push(() => resolve(Object.fromEntries(ids.filter(id => id !== 8103)
-                    .map(id => [id, { n: 1000 + id, y: 0 }]))));
-            });
-            __priceRegression.cards = [mount(8101, 0, true), mount(8102, 1), mount(8103, 2)];
+            host.className = 'ut-squad-pitch-view sbc';
+            const slot = document.createElement('div'); slot.className = 'ut-squad-slot-view';
+            const other = document.createElement('div'); other.className = 'fodder-gg-item-price';
+            const ft = document.createElement('div'); ft.className = 'fto-price-tag ut';
+            const value = document.createElement('div'); value.className = 'fto-price-value';
+            ft.append(value); slot.append(ft, other); host.append(slot); document.body.append(host);
+            async function shows(coin) {
+                value.firstChild ? value.firstChild.data = coin : value.textContent = coin;
+                await Promise.resolve();
+                return getComputedStyle(other).display !== 'none';
+            }
+            const shown = [await shows('900'), await shows('0'), await shows('1.2K')];
+            host.remove();
+            return shown;
         });
-        await page.waitForFunction(() => document.querySelectorAll('#sbc-price-regression .fsu-PriceBar').length === 3, null, { timeout: 5000 })
-            .catch(error => { throw new Error(error.message + '\n' + errors.join('\n')); });
-        const priceBefore = await page.evaluate(() => ({
-            overlap: getComputedStyle(__priceRegression.cards[0].badge).display !== 'none',
-            requests: __priceRegression.batches.length
-        }));
-        assert.equal(priceBefore.overlap, false, 'a priced FSU card must not also show the Fodder price badge');
-        await page.waitForFunction(() => __priceRegression.batches.length === 1);
-        assert.deepEqual(await page.evaluate(() => __priceRegression.batches[0].slice().sort()), [8102, 8103], 'batch only the two missing versions');
-        await page.evaluate(() => __priceRegression.pending.shift()());
-        await page.waitForFunction(() => __priceRegression.cards[1].slot.querySelector('.fsu-PriceValue').textContent.replace(/\D/g, '') === '9102');
-        assert.deepEqual(await page.evaluate(() => __priceRegression.cards.map(c => ({
-            fsu: c.slot.querySelectorAll('.fsu-PriceBar').length,
-            fodder: getComputedStyle(c.badge).display !== 'none'
-        }))), [{ fsu: 1, fodder: false }, { fsu: 1, fodder: false }, { fsu: 1, fodder: true }], 'keep the alternate quote when FSU has no price');
-        await page.evaluate(() => {
-            const r = __priceRegression, c = r.cards[1];
-            c.v.renderItem(c.p, r.palette); c.v.renderItem(c.p, r.palette);
-            const lateBadge = c.badge.cloneNode(true); c.slot.append(lateBadge);
+        assert.deepEqual(quote, [false,true,false], 'FUTTO quotes suppress Fodder only when usable');
+        const currentHook = await page.evaluate(() => UTSBCSquadDetailPanelViewController.prototype.initWithSBCSet.toString());
+        await page.addScriptTag({ content: futto });
+        assert.equal(await page.evaluate(() => UTSBCSquadDetailPanelViewController.prototype.initWithSBCSet.toString()), currentHook);
+        assert.equal(await page.getByRole('button', {name:'智能填充（按任务条件）',exact:true}).count(), 1);
+        const upstreamGuard = await page.evaluate(async () => {
+            const before = __eaCalls.buys;
+            info.run.smartSbc = true;
+            try { return {result:await fto.api.marketHelper.buyConceptPlayers([]), buys:__eaCalls.buys-before}; }
+            finally { info.run.smartSbc = false; }
         });
-        await page.waitForFunction(() => Array.from(__priceRegression.cards[1].slot.querySelectorAll('.fodder-gg-item-price')).every(b => getComputedStyle(b).display === 'none'));
-        assert.equal(await page.evaluate(() => __priceRegression.cards[1].slot.querySelectorAll('.fsu-PriceBar').length), 1);
-        assert.equal(await page.evaluate(() => __priceRegression.batches.length), 1, 'cached re-renders must not request prices again');
-        await page.evaluate(() => {
-            const r = __priceRegression;
-            r.reused = r.mount(8104, 3);
-            r.reused.v.renderItem(r.reused.p, r.palette);
-            r.reused.v.renderItem(r.reused.p, r.palette);
-        });
-        await page.waitForFunction(() => __priceRegression.batches.length === 2);
-        assert.deepEqual(await page.evaluate(() => __priceRegression.batches[1]), [8104], 'coalesce repeated renders of an uncached version');
-        await page.evaluate(() => {
-            const r = __priceRegression;
-            r.reused.p = r.player(8105); r.reused.v.renderItem(r.reused.p, r.palette);
-        });
-        await page.waitForFunction(() => __priceRegression.batches.length === 3);
-        await page.evaluate(() => __priceRegression.pending[1]());
-        await page.waitForFunction(() => __priceRegression.reused.slot.querySelector('.fsu-PriceValue').textContent.replace(/\D/g, '') === '9105');
-        await page.evaluate(() => __priceRegression.pending[0]());
-        await page.waitForFunction(() => info.roster.data[8104]?.n === 9104);
-        assert.equal(await page.evaluate(() => __priceRegression.reused.slot.querySelector('.fsu-PriceValue').textContent.replace(/\D/g, '')), '9105', 'late quote for the old card must not replace the current version');
-        await page.evaluate(() => {
-            const r = __priceRegression;
-            r.pending.length = 0;
-            r.removed = r.mount(8106, 4);
-        });
-        await page.waitForFunction(() => __priceRegression.batches.length === 4);
-        await page.evaluate(() => {
-            __priceRegression.removed.slot.remove();
-            __priceRegression.pending.shift()();
-        });
-        await page.waitForFunction(() => info.roster.data[8106]?.n === 9106);
-        assert.equal(await page.evaluate(() => __priceRegression.removed.slot.isConnected), false);
-        await page.evaluate(() => {
-            const r = __priceRegression;
-            info.set.card_price = false;
-            r.disabled = r.mount(8107, 5, true);
-        });
-        await page.waitForFunction(() => __priceRegression.disabled.v.__root.querySelector('span[p-id]'));
-        assert.equal(await page.evaluate(() => __priceRegression.disabled.slot.querySelectorAll('.fsu-PriceBar').length), 0, 'respect the card price display setting');
-        assert.equal(await page.evaluate(() => getComputedStyle(__priceRegression.disabled.badge).display !== 'none'), true);
-        await page.evaluate(() => {
-            const r = __priceRegression;
-            events.loadPlayerInfo = r.originalLoad; events.getPriceForUrl = r.originalPrice;
-            events.getPlayerBodyType = r.bodyType; r.host.remove();
-            repositories.Item.club.items.values = r.clubValues;
-            info.set.card_price = true;
-        });
-        console.log('PASS SBC live card price batching, no FSU/Fodder overlap, missing-price fallback, repeated renders, stale replies, removed cards and display setting');
-        const hooks = await page.evaluate(() => UTSBCSquadOverviewViewController.prototype.initWithSBCSet.toString());
-        await page.addScriptTag({ content: fsu });
-        assert.equal(await page.evaluate(() => UTSBCSquadOverviewViewController.prototype.initWithSBCSet.toString()), hooks);
+        assert.deepEqual(upstreamGuard,{result:{skipped:true},buys:0});
+        console.log('PASS valid quote ownership, empty quote fallback, duplicate install and FUTTO task interlock');
         await highValue.run(page);
         await page.getByRole('button', { name: '最新卡', exact: true }).click();
         await page.waitForFunction(() => document.querySelectorAll('.fgnew-card:not(:disabled)').length === 30);
@@ -764,7 +717,7 @@ async function main() {
         await page.getByRole('button', { name: '开始购买', exact: true }).click();
         await page.waitForFunction(() => __mockRuns?.length === 1 && document.querySelector('.fgnew-phase')?.textContent.includes('等待'));
         assert.equal(await page.evaluate(() => __fodderLatestCards.status().running), true);
-        await page.evaluate(() => events.smartSbcFill(__sbcController, __sbcController._fsu.smartSbcBtn));
+        await page.evaluate(() => events.smartSbcFill(__sbcController, __sbcButton));
         assert.equal(await page.evaluate(() => __eaCalls.saves), 1, 'Fodder active task must block smart SBC');
         await page.clock.fastForward(300000);
         await page.waitForFunction(() => __mockRuns.length === 2);
@@ -810,7 +763,7 @@ async function main() {
             finally { info.run.smartSbc = false; }
         });
         assert.equal(blocked, true);
-        console.log('PASS smart SBC blocks the shared Fodder purchase factory; duplicate FSU does not install hooks twice');
+        console.log('PASS smart SBC blocks the shared Fodder purchase factory; duplicate FUTTO does not install hooks twice');
         await page.getByRole('button', { name: '返回选卡', exact: true }).click();
         await page.getByRole('button', { name: '清空选择', exact: true }).click();
         await page.getByRole('button', { name: '收藏馆', exact: true }).click();
@@ -841,7 +794,6 @@ async function main() {
         await checkFodderRanking(page, () => { goldRefreshed = true; });
         await checkSharedBuying(page);
         await checkLatestGalleryList(page);
-        await page.screenshot({ path: path.join(root, '.gstack/three-script-browser.png') });
         assert.deepEqual(errors, []);
         // An unknown Gallery structure must leave the other native adapters usable and
         // report a permanent failure instead of displaying a misleading loading message.

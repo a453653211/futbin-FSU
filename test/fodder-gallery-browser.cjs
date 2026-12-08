@@ -1,5 +1,4 @@
 const assert = require('node:assert/strict');
-const path = require('node:path');
 
 // All services and the remote core are supplied by browser-check's offline fixtures.
 async function run(page) {
@@ -47,7 +46,6 @@ async function run(page) {
     await picker.locator('.fgnew-review').click();
     assert.deepEqual(await picker.locator('[data-fgnew-card]').evaluateAll(nodes => nodes.map(n => Number(n.dataset.fgnewCard)).sort()), [9101, 9102, 9103, 9107]);
     assert.equal(await quantity(9101).inputValue(), '2');
-    await page.screenshot({ path: path.join(__dirname, '../.gstack/gallery-free-buy.png') });
     for (const viewport of [{ width: 390, height: 844 }, { width: 1440, height: 1000 }]) {
         await page.setViewportSize(viewport);
         const layout = await picker.locator('.fgnew-grid').evaluate(n => ({ width: n.clientWidth, scrollWidth: n.scrollWidth, height: n.clientHeight }));

@@ -1,4 +1,4 @@
-/* Joint SBC planning and explicitly started procurement. Runs in FSU's closure. */
+/* Joint SBC planning and explicitly started procurement. Uses the shared EA adapter. */
 events.smartSbcCard = p => ({id:String(p.id),definitionId:p.definitionId,databaseId:p.databaseId,
     name:p.getStaticData?.()?.name || String(p.definitionId),rating:p.rating,rareflag:p.rareflag,
     nationId:p.nationId,leagueId:p.leagueId,clubId:repositories.TeamConfig.getLinkedTeam(p.teamId),
@@ -36,6 +36,7 @@ events.smartSbcGroup = async (controller, button) => {
     const adapter=events.smartSbcMarketAdapter(),scope=adapter.scope();
     info.run.smartSbc=true;
     const root=button.getRootElement(),panel=document.createElement('section');
+    panel.id='fc27-sbc-group';
     panel.style.cssText='padding:16px;background:#202630;color:white;line-height:1.6;max-height:65vh;overflow:auto;';
     root.after(panel);
     const add=(tag,text,parent=panel)=>{const node=document.createElement(tag);node.textContent=text;parent.append(node);return node;};
@@ -65,7 +66,7 @@ events.smartSbcGroup = async (controller, button) => {
         const active=(await request(()=>services.Squad.requestSquadById(list.activeSquadId))).data.squad;
         protectedIds=new Set(active.getPlayers().map(s=>String(s.getItem()?.id)));
         inventory=await events.smartSbcInventory(check,request);check();
-        return events.smartSbcCandidates(inventory).players.filter(p=>!protectedIds.has(String(p.id)));
+        return events.smartSbcCandidates(inventory, current).players.filter(p=>!protectedIds.has(String(p.id)));
     };
     const fullItems=solution=>{
         const d=descriptors.find(x=>x.id===solution.challengeId),items=d.entity.squad.getPlayers().map(s=>s.getItem());
@@ -117,7 +118,7 @@ events.smartSbcGroup = async (controller, button) => {
     };
     const run=async fn=>{
         if(busy)return;busy=true;saveButton.disabled=true;buyButton.disabled=true;expandButton.disabled=true;
-        try{check();await fn();}catch(e){status.textContent=e.message;console.warn('[FSU 整组 SBC]',e);}
+        try{check();await fn();}catch(e){status.textContent=e.message;console.warn('[FUTTO 整组 SBC]',e);}
         finally{busy=false;render();expandButton.disabled=!!plan?.verified;if(!panel.isConnected)info.run.smartSbc=false;}
     };
     const makeButton=(label,fn)=>{const b=add('button',label,actions);b.style.cssText='margin:4px;padding:8px;';b.onclick=fn;return b;};
@@ -229,7 +230,7 @@ events.smartSbcGroup = async (controller, button) => {
         }else status.textContent='本轮未找到完整方案；未证明库存不足。可扩大搜索，或关闭后重新规划。';
     };
     const expandButton=makeButton('扩大搜索并列出缺卡',()=>run(async()=>{
-        const owned=await refreshInventory(),concepts=new Map(),criteria=events.ignorePlayerToCriteria({lock:false});
+        const owned=await refreshInventory(),concepts=new Map(),criteria=events.ignorePlayerToCriteria({lock:false}, current);
         const cap=Number(info.set.goldenrange);
         for(let offset=0,page=0;page<30;page++){
             status.textContent=`读取可补购版本：第 ${page+1} 页（最多 30 页）…`;
@@ -260,7 +261,7 @@ events.smartSbcGroup = async (controller, button) => {
             const d=events.smartSbcDescriptor(entity);descriptors.push(d);signatures.set(d.id,events.smartSbcSignature(entity.squad));
         }
         const candidates=await refreshInventory();await solve(candidates);
-    }catch(e){status.textContent=e.message;console.warn('[FSU 整组 SBC]',e);}
+    }catch(e){status.textContent=e.message;console.warn('[FUTTO 整组 SBC]',e);}
     finally{busy=false;render();expandButton.disabled=!!plan?.verified;
         // Keep one panel owner until closed; this prevents two planners reserving the same cards.
         const watch=setInterval(()=>{if(!panel.isConnected){clearInterval(watch);if(!busy)info.run.smartSbc=false;}},500);
