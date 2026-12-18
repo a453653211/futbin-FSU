@@ -40,7 +40,7 @@ function installMigratedTools(page, runtime) {
     let upstreamBusy = false;
     const fodderBusy = () => {
         const retry = page.__fodderGalleryRetry5m?.status();
-        return page.__fodder?.gallery?.run?.running || page.__fodderLatestCards?.status().running ||
+        return page.__fgPackBatch?.running || page.__fodder?.gallery?.run?.running || page.__fodderLatestCards?.status().running ||
             (retry && retry.phase !== 'idle');
     };
     const events = {

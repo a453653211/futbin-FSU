@@ -537,8 +537,10 @@ async function main() {
             const core = fs.readFileSync(process.env.FC27_FODDER_CORE_PATH, 'utf8');
             await require('./fodder-purchase-listing-browser.cjs')(browser, fodder, core, bootScripts, eaURL, publicBody);
             if (listingOnly) return;
-            await require('./fodder-market-browser.cjs')(browser, fodder, core);
-            await checkNativeScoreRanking(browser, core);
+            if (core.includes('bulkList.fromLive')) {
+                await require('./fodder-market-browser.cjs')(browser, fodder, core);
+                await checkNativeScoreRanking(browser, core);
+            }
         }
 
         await checkGallerySidebar(browser);
@@ -794,6 +796,7 @@ async function main() {
         await checkFodderRanking(page, () => { goldRefreshed = true; });
         await checkSharedBuying(page);
         await checkLatestGalleryList(page);
+        await require('./fodder-packs-browser.cjs')(page, fodder);
         assert.deepEqual(errors, []);
         // An unknown Gallery structure must leave the other native adapters usable and
         // report a permanent failure instead of displaying a misleading loading message.

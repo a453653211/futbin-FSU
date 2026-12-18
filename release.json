@@ -1,14 +1,15 @@
 {
   "importedAt": "2026-10-16",
   "futto": {
-    "version": "27.2.3",
+    "version": "27.2.4",
     "checkedUpstream": "27.5.1",
     "source": "src/futto-loader.js",
     "file": "dist/FUTTO-smart-sbc.user.js"
   },
   "fodder": {
     "baseVersion": "0.5.4",
-    "version": "0.5.27",
+    "version": "0.8.0",
+    "checkedUpstream": "2.0.0",
     "source": "src/fodder.user.js",
     "file": "dist/Fodder.user.js",
     "baseSha256": "2465d6d22ae9b75965be735d910b718821186b377b510ebca01a0521a7a4fbe9"

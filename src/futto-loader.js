@@ -3,7 +3,7 @@
 // @name:zh-CN   FUTTO · 智能 SBC
 // @name:en      FUTTO · Smart SBC
 // @namespace    https://futcd.com/
-// @version      27.2.3
+// @version      27.2.4
 // @description  FUTTO 最新公开版及本项目的智能 SBC、整组规划和高价值移卡
 // @match        https://www.ea.com/ea-sports-fc/ultimate-team/web-app/*
 // @match        https://www.ea.com/*/ea-sports-fc/ultimate-team/web-app/*

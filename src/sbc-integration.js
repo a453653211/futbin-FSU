@@ -5,7 +5,7 @@ events.smartSbcCheckIdle = (allowHighValue = false) => {
     const page = typeof unsafeWindow === 'undefined' ? {} : unsafeWindow;
     const retry = page.__fodderGalleryRetry5m?.status();
     if ((!allowHighValue && info.run.highValue) || info.run.template || info.run.losauction || info.run.bulkbuy || info.run.openPacks || info.autoSbc?.running || info.packSbcLoop?.running ||
-        page.__fodder?.gallery?.run?.running || page.__fodderLatestCards?.status().running || (retry && retry.phase !== 'idle'))
+        page.__fgPackBatch?.running || page.__fodder?.gallery?.run?.running || page.__fodderLatestCards?.status().running || (retry && retry.phase !== 'idle'))
         throw new Error('其他 FUTTO / Fodder / 高价值卡任务正在运行，请先停止后再继续。');
 };
 events.smartSbcObserve = (observable) => new Promise((resolve, reject) => {
