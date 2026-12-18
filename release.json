@@ -8,7 +8,7 @@
   },
   "fodder": {
     "baseVersion": "0.5.4",
-    "version": "0.8.0",
+    "version": "0.9.0",
     "checkedUpstream": "2.0.0",
     "source": "src/fodder.user.js",
     "file": "dist/Fodder.user.js",

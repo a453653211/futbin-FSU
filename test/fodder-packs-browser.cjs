@@ -4,6 +4,11 @@ const {functions} = require('./helpers.cjs');
 // Same inventory and EA observables for the regular offline run and the real hosted stack hook.
 async function checkPacks(page, installer, hosted = false) {
     const batch = functions(installer, ['createFodderPackBatch']).createFodderPackBatch;
+    const imagePath = '**/__mock_portrait/*';
+    const mockPhoto = route => route.request().url().endsWith('/2018')
+        ? route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle r="15" cx="16" cy="16"/></svg>'})
+        : route.fulfill({status:404,body:''});
+    await page.route(imagePath, mockPhoto);
     await page.evaluate(({batch,hosted}) => {
         if (!hosted) window.__fgPackBatch = Function('return (' + batch + ')(window)')();
         const observe = reply => ({observe(owner,cb) { queueMicrotask(() => cb(this,reply)); }, unobserve() {}});
@@ -12,6 +17,11 @@ async function checkPacks(page, installer, hosted = false) {
         window.ItemPile.TRANSFER = 5; window.ItemPile.PURCHASED = 6;
         let remaining, items, mode, opened, serial;
         const log = text => packTrace.push([text,Date.now()]);
+        window.packPriorAssets=window.AssetLocationUtils;
+        window.AssetLocationUtils={getPortraitImageUri:(id,guid)=>{
+            packPhotos.push([id,guid || '']);
+            return location.origin+'/__mock_portrait/'+id;
+        }};
         window.packPriorBridge=window.__fodderGalleryBridge;
         window.__fodderGalleryBridge={prices:async(ids,platform)=>{
             packQuotes.push([ids,platform]);
@@ -27,7 +37,8 @@ async function checkPacks(page, installer, hosted = false) {
                 if (mode === 'limited') return observe({success:false,status:429});
                 opened++;
                 items = Array.from({length:this.itemQuantity}, (_,i) => ({
-                    id:++serial, definitionId:i+1010, pile:6, tradable:i === 9,
+                    id:++serial, definitionId:i+1010, databaseId:i+2010, pile:6, tradable:i === 9,
+                    guidAssetId:i===8?'alt':'',isSpecial:()=>i===8,
                     isPlayer:()=>this.itemQuantity===5 || i!==0, isDuplicate:()=>i >= 8,
                     rating:[92,84,82,83,80,85,80,81,73,82][i], getStaticData:()=>({name:'Player '+i}),
                     isTradeableDuplicate:()=>i === 9, isStorable:()=>i === 8
@@ -96,7 +107,7 @@ async function checkPacks(page, installer, hosted = false) {
             view.setPacks(remaining);
         };
         window.resetPacks = (kind='normal') => {
-            window.packTrace=[]; window.packQuotes=[]; opened=0; serial=100; mode=kind;
+            window.packTrace=[]; window.packQuotes=[]; window.packPhotos=[]; opened=0; serial=100; mode=kind;
             services.User.getUser().getSelectedPersona().id=12;
             items=mode==='pending' ? [{id:88}] : [];
             remaining = [new Pack(7582),new Pack(84),new Pack(7582),new Pack(7582,true),new Pack(7582),
@@ -148,6 +159,21 @@ async function checkPacks(page, installer, hosted = false) {
     };
     const panel = page.locator('.fg-pack-progress');
     const report = panel.locator('.fg-pack-report');
+    const checkReport = async (title,players,quantities,tiers) => {
+        const total = quantities.reduce((n,q)=>n+q,0);
+        const pct = (n,base) => +(n*100/base).toFixed(1)+'%';
+        assert.equal(await panel.locator('.fg-pack-subtitle').textContent(),title);
+        assert.equal(await panel.locator('progress,.fg-pack-stage').count(),0);
+        assert.match(await panel.innerText(),/未分配区已清空/);
+        assert.equal(await report.locator('.fg-pack-total').textContent(),String(total));
+        assert.deepEqual(await report.locator('.fg-pack-legend .fg-pack-key').allTextContents(),['俱乐部','SBC 仓库','转会列表']);
+        assert.deepEqual(await report.locator('.fg-pack-legend .fg-pack-number').allTextContents(),quantities.map(String));
+        assert.deepEqual(await report.locator('.fg-pack-legend .fg-pack-pct').allTextContents(),quantities.map(n=>pct(n,total)));
+        assert.equal(await report.locator('.fg-pack-scores .fg-pack-label .fg-pack-note').textContent(),'共 '+players+' 张');
+        assert.deepEqual(await report.locator('.fg-pack-tiers .fg-pack-key').allTextContents(),tiers.map((_,i)=>i+83+'+'));
+        assert.deepEqual(await report.locator('.fg-pack-tiers .fg-pack-number').allTextContents(),tiers.map(n=>n+' 张'));
+        assert.deepEqual(await report.locator('.fg-pack-tiers .fg-pack-pct').allTextContents(),tiers.map(n=>pct(n,players)));
+    };
     const close = async () => { await panel.getByText('关闭').click(); await panel.waitFor({state:'detached'}); };
     await run();
     assert.equal(await page.evaluate(() => {
@@ -156,11 +182,21 @@ async function checkPacks(page, installer, hosted = false) {
     await advance();
     const round = ['open:7582:false','read','storage','transfer','move:7:8:false','move:10:1:true','move:5:1:false','read'];
     assert.deepEqual(await trace(), ['read',...round,...round,...round], await panel.innerText());
-    assert.match(await panel.innerText(), /3\/3.*俱乐部 24.*SBC 仓库 3.*转会列表 3/);
-    assert.match(await report.innerText(),/本次获得 27 名球员/);
-    assert.deepEqual(await report.locator('.fg-pack-tiers>div').allTextContents(),['83+ 9 张','84+ 6 张','85+ 3 张']);
+    await checkReport('1 类 · 3 包',27,[24,3,3],[9,6,3]);
     assert.deepEqual(await report.locator('.fg-pack-player').allTextContents(),['Player 8','Player 8','Player 8','Player 9','Player 9']);
     assert.equal(await report.locator('.fg-pack-value').first().innerText(),'15,000');
+    await page.waitForFunction(()=>document.querySelectorAll('.fg-pack-photo img:not([hidden])').length===3 &&
+        document.querySelectorAll('.fg-pack-photo img').length===3);
+    assert.equal(await report.locator('.fg-pack-initial').count(),2);
+    assert.deepEqual(await page.evaluate(()=>packPhotos.slice(0,3)),[[1018,'alt'],[2018,''],[1018,'alt']]);
+    const viewport = page.viewportSize();
+    if (viewport) {
+        for (const width of [390,640,1024]) {
+            await page.setViewportSize({width,height:740});
+            assert.ok(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1), 'report overflow at '+width);
+        }
+        await page.setViewportSize(viewport);
+    }
     assert.match(await report.innerText(),/3 张暂无报价/);
     assert.deepEqual(await page.evaluate(()=>packQuotes),[[[1011,1012,1013,1014,1015,1016,1017,1018,1019],
         await page.evaluate(()=>services.User.getUser().getSelectedPersona().isPC?'PC':'PS')]]);
@@ -192,8 +228,7 @@ async function checkPacks(page, installer, hosted = false) {
     await advance();
     assert.deepEqual(await trace(),['open:7582:false','reload','read',
         ...Array.from({length:6},()=>['open:7582:false','read','move:7:5:false','read']).flat()],await panel.innerText());
-    assert.match(await panel.innerText(),/6\/6.*俱乐部 30/);
-    assert.match(await report.innerText(),/本次获得 30 名球员/);
+    await checkReport('1 类 · 6 包',30,[30,0,0],[18,12,6,6,6,6,6,6,6,6]);
     await close();
     console.log('PASS manual 1 of 7, rebuilt Store inventory, one refresh, exactly 6 remaining packs and no prior items in summary');
     for (const [mode,reason] of [['pending','原有未分配'],['foreign','不一致'],['full','空间不足'],['partial','未确认全部'],['limited','429'],['timeout','超时'],['user','已停止'],['account','账号或平台']]) {
@@ -239,14 +274,13 @@ async function checkPacks(page, installer, hosted = false) {
     assert.deepEqual(await trace(),[]);
     await select();
     await launch();
+    assert.match(await panel.innerText(),/2 类 · 共 4 包/);
+    for(let i=0;i<24;i++) await page.clock.fastForward(5100);
+    assert.match(await panel.innerText(),/第 2\/2 类 · 组合包 84/);
     await advance();
     const singleRound = ['open:84:false',...round.slice(1)];
     assert.deepEqual(await trace(),['read',...round,...round,...round,...singleRound],await panel.innerText());
-    assert.match(await panel.innerText(),/2 类 · 共 4 包/);
-    assert.match(await panel.innerText(),/第 2\/2 类 · 组合包 84/);
-    assert.match(await panel.innerText(),/4\/4.*俱乐部 32.*SBC 仓库 4.*转会列表 4/);
-    assert.match(await report.innerText(),/本次获得 36 名球员/);
-    assert.deepEqual(await report.locator('.fg-pack-tiers>div').allTextContents(),['83+ 12 张','84+ 8 张','85+ 4 张']);
+    await checkReport('2 类 · 4 包',36,[32,4,4],[12,8,4]);
     assert.equal(await choice('7582:true').isChecked(),false);
     assert.ok(await page.evaluate(()=>packTrace.every((row,i)=>!i||row[1]-packTrace[i-1][1]>=5000)));
     await close();
@@ -265,11 +299,13 @@ async function checkPacks(page, installer, hosted = false) {
         assert.ok((await panel.innerText()).includes(reason),await panel.innerText());
         if(kind==='stop') {
             assert.deepEqual(await page.evaluate(()=>packQuotes),[]);
-            assert.match(await report.innerText(),/已核对 9 名球员/);
+            assert.match(await report.innerText(),/已核对 9 张/);
+            assert.equal(await report.locator('.fg-pack-ring').count(),0);
         }
         await close();
     }
-    await page.evaluate(()=>{resetPacks();window.__fodderGalleryBridge=window.packPriorBridge;});
+    await page.unroute(imagePath,mockPhoto);
+    await page.evaluate(()=>{resetPacks();window.__fodderGalleryBridge=window.packPriorBridge;window.AssetLocationUtils=window.packPriorAssets;});
     console.log('PASS multi-select owned packs only, clear, redraw, hidden groups, exact list order, variants, replacement, cancellation and cross-group stops');
     console.log('PASS same-type 3×10 packs, exact duplicate routing, no listing, capacity, pending items, partial moves, failure, timeout, stop and account switch');
 }

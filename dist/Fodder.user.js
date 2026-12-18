@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fodder — SBC tools for FC 26
 // @namespace    https://fodder.gg
-// @version      0.8.0
+// @version      0.9.0
 // @description  图鉴循环购买、余额不足跳过、可选成交后挂牌，支持勾选多类组合包连开和重复卡分配。非官方本地增强版。
 // @match        https://www.ea.com/*
 // @run-at       document-idle
@@ -110,7 +110,7 @@ function createFodderModalRetry(w) {
   'use strict';
   const d = w.document;
   const INTERVAL = 300000;
-  const VERSION = '0.8.0';
+  const VERSION = '0.9.0';
   let ready = false, failure = '', listingFailure = '', selectedModal = null, panel = null, enabled = false;
   let arm = null, active = null, ticker = null, observer = null, queued = false;
   let message = '加载循环功能…';
@@ -1240,7 +1240,7 @@ function createFodderPackBatch(w) {
   const own = p => p?.isMyPack === true && !p.__fodderOpened && typeof p.open === 'function' &&
     !p.isPlayerPickPack && typeof p.tradable === 'boolean' && /^[1-9]\d*$/.test(String(p.id));
   const scope = () => {
-    const persona = w.services.User.getUser()?.getSelectedPersona?.();
+    const persona = w.services?.User?.getUser?.()?.getSelectedPersona?.();
     const market = persona?.isPC ? 'pc' : persona?.isXbox ? 'xb' : persona?.isPlaystation ? 'ps' : persona?.isSwitch ? 'ns' : '';
     return persona?.id && market ? [persona.id, persona.sku ?? persona._sku ?? '', market].join(':') : null;
   };
@@ -1279,19 +1279,109 @@ function createFodderPackBatch(w) {
 .fg-pack-bar button{display:block;cursor:pointer;white-space:nowrap;padding:9px 12px;border:0;border-radius:9px;font:inherit;background:#ffffff12;color:inherit}
 .fg-pack-bar .fg-pack-go{background:#7ce7b6;color:#0b2a26}
 .fg-pack-bar button:hover{filter:brightness(1.1)}
-.fg-pack-progress{box-sizing:border-box;max-height:90vh;overflow-y:auto;font:15px/1.5 system-ui,sans-serif;box-shadow:0 18px 80px #03071288}
+.fg-pack-progress{box-sizing:border-box;margin:auto;background:#15202e;color:#f4f7fa;padding:22px;border:1px solid #405365;border-radius:16px;width:min(410px,92vw);max-width:96vw;max-height:92vh;max-height:92dvh;overflow-y:auto;font:15px/1.5 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;box-shadow:0 18px 80px #03071288;overscroll-behavior:contain;color-scheme:dark}
 .fg-pack-progress strong{font-size:18px}
 .fg-pack-progress p{margin:6px 0}
-.fg-pack-report{margin-top:12px;padding-top:4px;border-top:1px solid #ffffff26;font-variant-numeric:tabular-nums}
-.fg-pack-label{font-weight:700;margin:8px 0}
-.fg-pack-tiers{display:flex;flex-wrap:wrap;gap:6px}
-.fg-pack-tiers>div{padding:4px 8px;border-radius:6px;font-size:14px;background:#ffffff0d;color:#b3c3d1}
-.fg-pack-tiers .fg-pack-hit{color:#9ff1ce;background:#2a4948}
-.fg-pack-rank{display:grid;grid-template-columns:32px 1fr auto;align-items:center;gap:10px;padding:4px 0}
-.fg-pack-rating{text-align:center;border-radius:5px;background:#38495f;color:#fff;font-weight:700}
-.fg-pack-player{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.fg-pack-value{font-weight:700;color:#f6dc93}
-.fg-pack-note{font-size:13px;color:#becbd9}
+.fg-pack-progress svg{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;width:18px;height:18px;flex:none}
+.fg-pack-actions{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin-top:14px}
+.fg-pack-actions .btn-standard{font:600 14px/1.4 system-ui,"Microsoft YaHei",sans-serif;height:auto;min-height:36px;min-width:96px;padding:8px 18px;cursor:pointer;border-radius:9px;color:white;background:#334457;border:1px solid #8195a7}
+.fg-pack-actions .btn-standard:focus-visible{outline:2px solid #8cefc6;outline-offset:2px}
+.fg-pack-progress.fg-pack-settled{--club-color:#63e0b2;--storage-color:#b29afd;--transfer-color:#6aafff;--pad:22px;--muted:#a5b6c9;width:min(734px,95vw);padding:var(--pad);background:#131d2b}
+.fg-pack-progress.fg-pack-complete{padding:0}
+.fg-pack-complete>strong{display:flex;align-items:center;gap:13px;position:relative;overflow:hidden;padding:16px var(--pad);color:#f0fcf8;font-size:22px;font-weight:780;letter-spacing:.02em;border-bottom:1px solid #6fdaa229;background:linear-gradient(112deg,#1d413f,#172635 73%)}
+.fg-pack-complete>strong::before{content:"";width:6px;height:21px;transform:skew(-19deg);background:#80f7c6;box-shadow:9px 0 0 #5bcba1aa; margin:0 7px 0 4px}
+.fg-pack-complete>strong::after{content:"";position:absolute;inset:0 0 0 52%;pointer-events:none;opacity:.52;background:linear-gradient(120deg,transparent 25%,#67e1b210 25% 52%,transparent 52% 55%,#67e1b21a 55% 70%,transparent 70%),url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 300 84'%3E%3Cg transform='rotate(-19 176 45)' fill='none' stroke='%2370e6b3' stroke-width='1.6' opacity='.45'%3E%3Cpath d='M51 118V-22H271V118H51ZM161-22V118M271 7H232V89H271M271 29H255V67H271M232 32Q214 48 232 64'/%3E%3Ccircle cx='161' cy='48' r='23'/%3E%3Ccircle cx='161' cy='48' r='2'/%3E%3C/g%3E%3C/svg%3E") right center/auto 100% no-repeat;mask-image:linear-gradient(90deg,transparent,#000 45%)}
+.fg-pack-subtitle{font-size:14px;color:#b7dace;font-weight:500;letter-spacing:0}
+.fg-pack-report{padding:18px 0 0}
+.fg-pack-complete>.fg-pack-report{padding:18px var(--pad) 0}
+.fg-pack-label{display:flex;align-items:center;gap:7px;font-size:16px;line-height:22px;font-weight:700;color:#f1f6fb;margin:0 0 13px}
+.fg-pack-label svg,.fg-pack-complete [role=status] svg{color:var(--club-color)}
+.fg-pack-top .fg-pack-label svg{color:#ffda86}
+.fg-pack-note{color:var(--muted);font-size:13px;font-weight:450;line-height:1.5}
+.fg-pack-label .fg-pack-note{margin-inline-start:auto}
+.fg-pack-top>.fg-pack-note,.fg-pack-tiers+.fg-pack-note{margin-top:8px}
+.fg-pack-list{display:flex;justify-content:center;gap:10px}
+.fg-pack-skeleton,.fg-pack-rank{position:relative;isolation:isolate;flex:1;min-width:0;max-width:154px;box-sizing:border-box;display:flex;align-items:center;flex-direction:column;text-align:center;overflow:hidden;background:linear-gradient(174deg,#2e4055,#1c293a 65%);border:1px solid #3c5067;border-radius:12px;padding:0 6px 10px}
+.fg-pack-skeleton{height:166px}
+.fg-pack-photo{position:relative;display:grid;place-items:center;isolation:isolate;width:calc(100% + 12px);height:100px;overflow:hidden;background:radial-gradient(ellipse farthest-side at 55% 75%,#5a88a384,transparent),linear-gradient(122deg,transparent 33%,#daeaff08 33% 50%,transparent 50% 54%,#daeaff0b 54% 76%,transparent 76%)}
+.fg-pack-photo:after{content:"";position:absolute;inset:81% 0 -1px;background:linear-gradient(transparent,#1d2a3a)}
+.fg-pack-initial{font-weight:800;font-size:38px;color:#e1f3ffcc}
+.fg-pack-photo img:not([hidden]){display:block;position:absolute;bottom:0;left:5%;width:95%;height:100%;object-fit:contain;object-position:center bottom;filter:drop-shadow(0 6px 9px #0406084d)}
+.fg-pack-rating{position:absolute;top:8px;left:9px;font:750 19px/1.1 system-ui,sans-serif;color:#f1f7ff;letter-spacing:-.03em;text-shadow:0 1px 5px #07101d}
+.fg-pack-player{max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin:4px 0 2px;font-size:14px;line-height:21px;font-weight:600}
+.fg-pack-player.fg-pack-long{font-size:13px;letter-spacing:-.25px}
+.fg-pack-value{display:flex;align-items:center;gap:5px;font:700 16px/1.4 system-ui,sans-serif;color:#ffe19d}
+.fg-pack-priced .fg-pack-value:before{content:"";width:12px;height:12px;box-sizing:border-box;border-radius:50%;border:1px solid #ffe5a0;background:linear-gradient(115deg,#d89e40 34%,#ffe9a9 35% 54%,#ecb755 55%);box-shadow:inset 0 0 0 1px #956829}
+.fg-pack-priced:first-child{border-color:#e7bd67;background:linear-gradient(155deg,#624b2b,#352d26 63%);box-shadow:0 0 22px #ebb34813}
+.fg-pack-priced:first-child .fg-pack-photo{background:radial-gradient(ellipse at 55% 90%,#ffca6890,transparent 73%),repeating-conic-gradient(from 12deg at 55% 120%,#ffdb8024 0 10deg,transparent 10deg 22deg)}
+.fg-pack-priced:first-child .fg-pack-photo:after{background:linear-gradient(transparent,#352d26)}
+.fg-pack-priced:first-child .fg-pack-value,.fg-pack-priced:first-child .fg-pack-rating{color:#ffdc82}
+.fg-pack-priced:first-child:after{content:"";position:absolute;right:8px;top:10px;width:17px;height:15px;background:#ffda7a;clip-path:polygon(0 16%,27% 43%,50% 0,73% 43%,100% 16%,88% 83%,12% 83%,12% 92%,88% 92%,88% 100%,12% 100%)}
+.fg-pack-charts{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.fg-pack-top+.fg-pack-charts{margin-top:18px}
+.fg-pack-charts>div{min-width:0;border-radius:12px;border:1px solid #324154;background:#1a2636;padding:14px 16px 15px}
+.fg-pack-scores:only-child{grid-column:1/-1}
+.fg-pack-piles{display:flex;flex-direction:column}
+.fg-pack-pie{flex:1;display:flex;align-items:center;gap:16px}
+.fg-pack-ring{width:96px;aspect-ratio:1;border-radius:50%;background:conic-gradient(var(--club-color) var(--club),var(--storage-color) var(--club) var(--stored),var(--transfer-color) var(--stored));position:relative;isolation:isolate;display:flex;flex:none;align-items:center;justify-content:center;flex-direction:column}
+.fg-pack-ring:before{content:"";position:absolute;inset:9px;border-radius:50%;z-index:-1;background:#1a2636}
+.fg-pack-total{font-size:24px;line-height:1.2;font-weight:760}
+.fg-pack-unit{color:var(--muted);font-size:12px}
+.fg-pack-legend{flex:1}
+.fg-pack-line{display:flex;align-items:center;gap:8px;min-height:32px;white-space:nowrap;font-size:13px}
+.fg-pack-key{color:#d6e2ef}
+.fg-pack-legend .fg-pack-key:before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:var(--dot)}
+.fg-pack-number{font-weight:650;margin-inline-start:auto}
+.fg-pack-pct{text-align:end;min-width:44px;color:var(--muted)}
+.fg-pack-tiers .fg-pack-key{min-width:30px;font-weight:650}
+.fg-pack-tiers .fg-pack-number{min-width:44px;text-align:end}
+.fg-pack-meter{height:7px;background:#354559;flex:1;border-radius:8px;overflow:hidden}
+.fg-pack-meter:before{content:"";display:block;height:100%;width:var(--share);background:#6ae0b5;border-radius:8px;transform-origin:left}
+.fg-pack-complete .fg-pack-actions{padding:14px var(--pad) 16px;margin:0;justify-content:space-between}
+.fg-pack-complete [role=status]{display:flex;align-items:center;gap:6px;font-size:13px;color:#bfcedf}
+.fg-pack-complete .fg-pack-actions .btn-standard{border-color:transparent;background:#7de7b9;color:#102921;font-weight:700}
+.fg-pack-actions .btn-standard:hover{filter:brightness(1.08)}
+@media(max-width:740px){
+  .fg-pack-progress.fg-pack-settled{--pad:16px}
+  .fg-pack-charts>div{padding:12px}
+  .fg-pack-pie{gap:10px}
+  .fg-pack-ring{width:78px}
+  .fg-pack-ring:before{inset:7px}
+  .fg-pack-line{gap:5px}
+  .fg-pack-list{gap:6px}
+  .fg-pack-player{font-size:13px}
+  .fg-pack-player.fg-pack-long{max-width:calc(100% + 8px);font-size:12px;letter-spacing:-.38px}
+  .fg-pack-photo{height:86px}
+}
+@media(max-width:625px){
+  .fg-pack-charts{grid-template-columns:1fr}
+  .fg-pack-pie{gap:clamp(8px,calc(100vw - 330px),22px)}
+  .fg-pack-list{display:grid;grid-template-columns:1fr}
+  .fg-pack-skeleton,.fg-pack-rank{max-width:none;padding:0 10px 0 0;display:grid;grid-template-columns:46px 26px 1fr auto;gap:6px;text-align:left;height:48px;border-radius:9px}
+  .fg-pack-rating{position:static;font-size:15px;text-align:center}
+  .fg-pack-photo{width:46px;height:46px}
+  .fg-pack-initial{font-size:21px}
+  .fg-pack-priced:first-child:after,.fg-pack-photo:after{display:none}
+  .fg-pack-player{margin:0}
+  .fg-pack-player.fg-pack-long{max-width:100%;font-size:13px;letter-spacing:normal}
+  .fg-pack-value{font-size:14px}
+  .fg-pack-label{font-size:15px;margin-bottom:8px}
+  .fg-pack-complete>strong{font-size:19px;gap:9px}
+  .fg-pack-complete>strong:after{left:68%}
+  .fg-pack-complete .fg-pack-actions{position:sticky;bottom:0;background:#131d2b;z-index:2}
+}
+@media(max-width:360px){
+  .fg-pack-progress.fg-pack-settled{--pad:11px}
+  .fg-pack-player.fg-pack-long{font-size:12px;letter-spacing:-.2px}
+  .fg-pack-pie{gap:10px}
+  .fg-pack-label .fg-pack-note{font-size:12px}
+}
+@media(prefers-reduced-motion:no-preference){
+  .fg-pack-meter:before{animation:fgPackMeter .45s ease-out}
+  .fg-pack-skeleton{animation:fgPackPulse .8s ease-in-out infinite alternate}
+}
+@keyframes fgPackMeter{from{transform:scaleX(0)}}
+@keyframes fgPackPulse{to{opacity:.45}}
 .fg-pack-progress::backdrop{background:#070e1aa6}
 .fg-pack-stage{font-size:14px;color:#9eedcc;overflow-wrap:anywhere}
 .fg-pack-progress progress::-webkit-progress-bar{background:#37475c;border-radius:8px;overflow:hidden}
@@ -1410,30 +1500,132 @@ function createFodderPackBatch(w) {
         try { data = card.getStaticData?.(); } catch {}
         const name = data?.name || data?.commonName || [data?.firstName,data?.lastName].filter(Boolean).join(' ') ||
           card.name || ('球员 ' + (id || '未知'));
-        players.push({id, name:String(name), rating:Number.isInteger(rating) && rating > 0 && rating <= 99 ? rating : 0});
+        let db, guid;
+        try {
+          db = Number(card.databaseId);
+          if (typeof card.guidAssetId === 'string' && card.guidAssetId && card.isSpecial?.() === true) guid = card.guidAssetId;
+        } catch {}
+        players.push({id,db,guid,name:String(name),rating:Number.isInteger(rating) && rating > 0 && rating <= 99 ? rating : 0});
       } catch {}
     }
   }
-  async function reportPlayers(report, players, owner, complete, stopped) {
-    const add = (parent,cls,text) => {
-      const el = d.createElement('div');
-      el.className = cls; el.textContent = text; parent.append(el);
-      return el;
+  function addStat(parent,cls,text) {
+    const el = d.createElement('div');
+    el.className = cls; el.textContent = text ?? ''; parent.append(el);
+    return el;
+  }
+  function packIcon(parent, path) {
+    const svg = d.createElementNS('http://www.w3.org/2000/svg','svg');
+    const line = d.createElementNS(svg.namespaceURI,'path');
+    svg.setAttribute('aria-hidden','true');
+    svg.setAttribute('viewBox','0 0 24 24');
+    line.setAttribute('d',path);
+    svg.append(line); parent.prepend(svg);
+  }
+  const share = (n,total) => (total ? +(100*n/total).toFixed(1) : 0) + '%';
+  function drawPiles(parent, moved) {
+    const total = moved.club + moved.storage + moved.transfer;
+    const section = addStat(parent,'fg-pack-piles');
+    const title = addStat(section,'fg-pack-label','物品去向');
+    packIcon(title,'M12 3a9 9 0 1 0 9 9h-9z M15 3.5V9h5.5a9 9 0 0 0-5.5-5.5z');
+    const body = addStat(section,'fg-pack-pie');
+    const ring = addStat(body,'fg-pack-ring');
+    ring.style.setProperty('--club',share(moved.club,total));
+    ring.style.setProperty('--stored',share(moved.club+moved.storage,total));
+    addStat(ring,'fg-pack-total',total);
+    addStat(ring,'fg-pack-unit','件物品');
+    const legend = addStat(body,'fg-pack-legend');
+    for (const [key,label] of [['club','俱乐部'],['storage','SBC 仓库'],['transfer','转会列表']]) {
+      const row = addStat(legend,'fg-pack-line');
+      row.style.setProperty('--dot','var(--'+key+'-color)');
+      addStat(row,'fg-pack-key',label);
+      addStat(row,'fg-pack-number',moved[key]);
+      addStat(row,'fg-pack-pct',share(moved[key],total));
+    }
+  }
+  function drawRatings(parent, players, complete) {
+    const section = addStat(parent,'fg-pack-scores');
+    section.title = '按球员卡总张数计算，各档累计统计。例如 84 分同时计入 83+ 和 84+。';
+    const title = addStat(section,'fg-pack-label','球员总评');
+    packIcon(title,'M4 20v-7m7 7V4m7 16V9');
+    const unknown = players.filter(p=>!p.rating).length;
+    addStat(title,'fg-pack-note',(complete ? '共 ' : '已核对 ') + players.length + ' 张');
+    if (players.length) {
+      const tiers = addStat(section,'fg-pack-tiers');
+      const max = players.reduce((n,p)=>Math.max(n,p.rating),85);
+      for (let rating=83; rating<=max; rating++) {
+        const n = players.filter(p=>p.rating>=rating).length;
+        const row = addStat(tiers,'fg-pack-line');
+        addStat(row,'fg-pack-key',rating + '+');
+        const bar = addStat(row,'fg-pack-meter');
+        const pct = share(n,players.length);
+        bar.style.setProperty('--share',pct);
+        addStat(row,'fg-pack-number',n + ' 张');
+        addStat(row,'fg-pack-pct',pct);
+      }
+      if (unknown) addStat(section,'fg-pack-note',unknown + ' 张评分未知，未计入各档');
+    } else addStat(section,'fg-pack-note','没有球员卡');
+  }
+  // Same portrait selection as EA's player view. Keep only primitive identifiers
+  // so the report never keeps live, movable inventory entities or creates item views.
+  function drawPortrait(row, player) {
+    const box = addStat(row,'fg-pack-photo');
+    box.setAttribute('aria-hidden','true');
+    const fallback = addStat(box,'fg-pack-initial',Array.from(player.name.trim())[0]?.toUpperCase() || '–');
+    const assets = w.AssetLocationUtils ?? (typeof AssetLocationUtils !== 'undefined' && AssetLocationUtils);
+    if (typeof assets?.getPortraitImageUri !== 'function') return;
+    const urls = [];
+    function source(id,guid) {
+      if (!Number.isSafeInteger(id) || id<=0) return;
+      try {
+        const path = guid ? assets.getPortraitImageUri(id,guid) : assets.getPortraitImageUri(id);
+        if (typeof path !== 'string' || !path) return;
+        const url = new URL(path,d.baseURI);
+        if (url.protocol === 'https:' && (url.origin === w.location.origin || /(^|\.)(ea|easports)\.com$/i.test(url.hostname)))
+          urls.push(url.href);
+      } catch {}
+    }
+    if (player.guid) source(player.id,player.guid);
+    source(player.db);
+    if (!urls.length) return;
+    const img = d.createElement('img');
+    img.alt = ''; img.draggable = false; img.hidden = true;
+    img.onload = () => { fallback.remove(); img.hidden = false; };
+    img.onerror = () => {
+      if (urls.length && box.isConnected) img.src = urls.shift();
+      else img.remove();
     };
+    box.append(img); img.src = urls.shift();
+  }
+  function drawTop(list, players, prices) {
+    for (const player of players.slice(0,5)) {
+      const row = addStat(list,'fg-pack-rank');
+      const price = prices.get(player.id);
+      drawPortrait(row,player);
+      addStat(row,'fg-pack-rating',player.rating || '—');
+      const name = addStat(row,'fg-pack-player',player.name);
+      if (player.name.length>13) name.classList.add('fg-pack-long');
+      addStat(row,'fg-pack-value',price?.toLocaleString('zh-CN') || '—');
+      row.title = player.name + (player.id ? ' · ID ' + player.id : '');
+      if (price) row.classList.add('fg-pack-priced');
+    }
+  }
+  async function reportPlayers(report, players, owner, complete, stopped, moved) {
     const active = () => report.isConnected && report.closest('dialog')?.open && scope() === owner;
     if (!active()) return;
     report.hidden = false;
-    const unknown = players.filter(p=>!p.rating).length;
-    add(report,'fg-pack-label',(complete ? '本次获得 ' : '已核对 ') + players.length + ' 名球员' +
-      (unknown ? ' · ' + unknown + ' 张评分未知' : ''));
+    const summary = addStat(report,'fg-pack-charts');
+    if (complete) drawPiles(summary,moved);
+    drawRatings(summary,players,complete);
     if (!players.length) return;
-    const tiers = add(report,'fg-pack-tiers','');
-    const max = players.reduce((n,p)=>Math.max(n,p.rating),85);
-    for (let rating=83; rating<=max; rating++) {
-      const n = players.filter(p=>p.rating>=rating).length;
-      add(tiers,n ? 'fg-pack-hit' : '',rating + '+ ' + n + ' 张');
-    }
-    const title = add(report,'fg-pack-label','正在获取球员参考价…');
+    const top = addStat(report,'fg-pack-top');
+    report.prepend(top);
+    const label = addStat(top,'fg-pack-label');
+    packIcon(label,'M6 4h12v6a6 6 0 0 1-12 0zM6 6H3v2q0 4 3.5 4M18 6h3v2q0 4-3.5 4M12 16v4m-4 1h8');
+    const title = addStat(label,'fg-pack-top-title','球员排行');
+    const hint = addStat(label,'fg-pack-note','正在获取参考价…');
+    const list = addStat(top,'fg-pack-list');
+    for (let i=0; i<Math.min(players.length,5); i++) addStat(list,'fg-pack-skeleton');
     const platform = owner.endsWith(':pc') ? 'PC' : 'PS';
     const ids = [...new Set(players.map(p=>p.id).filter(id=>Number.isSafeInteger(id) && id>0))];
     const prices = new Map();
@@ -1456,17 +1648,13 @@ function createFodderPackBatch(w) {
     }
     if (!active()) return;
     const ranked = players.filter(p=>prices.has(p.id)).sort((a,b)=>prices.get(b.id)-prices.get(a.id) || b.rating-a.rating);
-    title.textContent = ranked.length ? '价值前 ' + Math.min(ranked.length,5) + ' · ' + (platform==='PC'?'PC':'主机') + ' 参考价（金币）' :
+    title.textContent = ranked.length ? '价值前 ' + Math.min(ranked.length,5) : '总评排行';
+    hint.textContent = ranked.length ? (platform==='PC'?'PC':'主机') + ' 参考价 · 金币' :
       (stopped ? '已停止查价' : '暂无参考价') + ' · 按总评展示';
-    const list = ranked.length ? ranked : [...players].sort((a,b)=>b.rating-a.rating);
-    for (const player of list.slice(0,5)) {
-      const row = add(report,'fg-pack-rank','');
-      add(row,'fg-pack-rating',player.rating || '—');
-      add(row,'fg-pack-player',player.name).title = player.name + (player.id ? ' · ID ' + player.id : '');
-      add(row,'fg-pack-value',prices.get(player.id)?.toLocaleString('zh-CN') || '—');
-    }
+    list.replaceChildren();
+    drawTop(list,ranked.length ? ranked : [...players].sort((a,b)=>b.rating-a.rating),prices);
     if (ranked.length && ranked.length<players.length)
-      add(report,'fg-pack-note','另有 ' + (players.length-ranked.length) + ' 张暂无报价，未参与排名');
+      addStat(top,'fg-pack-note','另有 ' + (players.length-ranked.length) + ' 张暂无报价，未参与排名');
   }
 
   async function start(view, plan, api, button, owner) {
@@ -1476,17 +1664,18 @@ function createFodderPackBatch(w) {
     const panel = d.createElement('dialog'), heading = d.createElement('strong'), status = d.createElement('p');
     const progress = d.createElement('progress'), totals = d.createElement('p'), action = d.createElement('button');
     panel.className = 'fg-pack-progress';
-    panel.style.cssText = 'margin:auto;background:#192331;color:#f4f7fa;padding:22px;border:1px solid #506477;border-radius:14px;width:min(410px,86vw);line-height:1.6';
+    panel.setAttribute('aria-label','批量开包');
     heading.textContent = '批量开包 · ' + plan.length + ' 类 · 共 ' + count + ' 包';
     progress.max = count; progress.value = 0;
     progress.style.cssText = 'display:block;width:100%;accent-color:#55cf9d;margin:12px 0';
     status.setAttribute('role','status');
     action.className = 'btn-standard'; action.type = 'button'; action.textContent = '停止';
-    action.style.cssText = 'margin-top:12px;padding:6px 16px;border:1px solid #8195a7;color:white;background:#334457;border-radius:6px';
+    const footer = d.createElement('div');
+    footer.className = 'fg-pack-actions'; footer.append(action);
     const report = d.createElement('section'), players = [];
     report.className = 'fg-pack-report'; report.hidden = true;
     report.setAttribute('aria-label','开包统计');
-    panel.append(heading, stage, progress, totals, status, report, action);
+    panel.append(heading, stage, progress, totals, status, report, footer);
     d.body.append(panel);
     const moved = { club:0, storage:0, transfer:0 };
     let opened = 0, lastRequest = 0, verified = 0, complete = false;
@@ -1680,7 +1869,21 @@ function createFodderPackBatch(w) {
       job = null;
       if (button.isConnected) button.disabled = false;
       action.disabled = false; action.textContent = '关闭'; action.onclick = () => panel.close();
-      if (verified) void reportPlayers(report,players,owner,complete,task.stopped).catch(()=>{});
+      if (verified && scope() === owner && panel.open) {
+        panel.classList.add('fg-pack-settled');
+        if (complete) {
+          panel.classList.add('fg-pack-complete');
+          heading.textContent = '开包完成';
+          addStat(heading,'fg-pack-subtitle',plan.length + ' 类 · ' + count + ' 包');
+          status.textContent = '未分配区已清空';
+          packIcon(status,'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M8 12l3 3 5-6');
+          footer.prepend(status);
+          stage.remove(); progress.remove(); totals.remove();
+        }
+        void reportPlayers(report,players,owner,complete,task.stopped,moved).catch(()=>{
+          report.replaceChildren(totals);
+        });
+      }
     }
   }
   return Object.freeze({ mount, get running() { return !!job; } });
@@ -1691,7 +1894,7 @@ function createFodderPackBatch(w) {
  */
 function createFodderLatestCards(w, channel) {
   'use strict';
-  const d = w.document, YEAR = 27, VERSION = '0.8.0';
+  const d = w.document, YEAR = 27, VERSION = '0.9.0';
   const MAX_PER_CARD = 20, MAX_TOTAL_COPIES = 100, RETRY_INTERVAL = 5 * 60 * 1000;
   const LIST_URL = `https://www.futbin.com/${YEAR}/squads`;
   const FODDER_SOURCE = `https://www.futbin.com/${YEAR}/squad-building-challenges/cheapest-item-score`;
