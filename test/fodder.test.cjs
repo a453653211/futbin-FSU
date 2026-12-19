@@ -5,7 +5,7 @@ const acorn = require('acorn');
 const { functions, read } = require('./helpers.cjs');
 const source = read(require('../release.json').fodder.file);
 const names = ['installFodderPublicBridge', 'patchFodderBuyRun', 'patchFodderLatestBridge', 'patchFodderGalleryBridge', 'patchFodderScoreCandidates', 'useFodderMatchCheck', 'galleryMarketable', 'parsePlayer', 'mergeRosters', 'checkVariantIds'];
-const code = Object.values(functions(source, names)).join('\n');
+const code = Object.values(functions(source, ['fodderBindings',...names])).join('\n');
 function setup(window = {}) {
     const ctx = { window, URL, Set, Map, Date, console, GM_xmlhttpRequest: () => { throw new Error('No live requests permitted'); },
         num: v => v !== null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null };
@@ -79,6 +79,21 @@ test('Fodder ambiguous normal/holo version IDs cannot become separately purchasa
     const rows = c.checkVariantIds([{ resourceId: 777, variant: 'normal', status: 'metadata' },
         { resourceId: 777, variant: 'holo', status: 'metadata' }]);
     assert.ok(rows.every(r => r.status === 'error'));
+});
+test('hosted rebuilds can rename bindings but cannot mix identifiers or duplicate a pack hook', () => {
+    const {fodderBindings} = setup();
+    const tpl = 'run(@target.resourceId,@cap);if(@result.coins)';
+    const {match,bind} = fodderBindings('run(w.resourceId,A);if(T.coins) report(w,T); other(v);', 'test');
+    match(tpl);
+    match('report(@target,@result)');
+    assert.equal(bind('@target,@result.item,@cap'), 'w,T.item,A');
+    assert.throws(() => match('other(@target)'), /引用不一致/);
+    for (const text of ['run(w.resourceId,A);if(T.failed)', 'run(w.resourceId,A);if(T.coins)'.repeat(2)])
+        assert.throws(() => fodderBindings(text,'test').match(tpl), /未唯一匹配/);
+    assert.throws(() => fodderBindings('run(w.resourceId,w);if(T.coins)','test').match(tpl), /名称冲突/);
+    const shadowed = fodderBindings('run(w.resourceId,A);if(T.coins)','test',['w']);
+    shadowed.match(tpl);
+    assert.throws(() => shadowed.bind('@target'), /遮蔽/);
 });
 test('Fodder adapter fails on unknown/duplicate factory or missing risk confirmation', () => {
     const c = setup(), core = read('test/fixtures/fodder-core.js');

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fodder — SBC tools for FC 26
 // @namespace    https://fodder.gg
-// @version      0.9.0
+// @version      0.9.2
 // @description  图鉴循环购买、余额不足跳过、可选成交后挂牌，支持勾选多类组合包连开和重复卡分配。非官方本地增强版。
 // @match        https://www.ea.com/*
 // @run-at       document-idle
@@ -110,7 +110,7 @@ function createFodderModalRetry(w) {
   'use strict';
   const d = w.document;
   const INTERVAL = 300000;
-  const VERSION = '0.9.0';
+  const VERSION = '0.9.2';
   let ready = false, failure = '', listingFailure = '', selectedModal = null, panel = null, enabled = false;
   let arm = null, active = null, ticker = null, observer = null, queued = false;
   let message = '加载循环功能…';
@@ -451,6 +451,32 @@ function createFodderModalRetry(w) {
   });
 }
 
+// A hosted rebuild can rename identifiers without changing its version. Match
+// literal operations and require the same one-to-one binding at every use.
+function fodderBindings(source, label, reserved = []) {
+  const bindings = new Map(), roles = new Map();
+  function match(template) {
+    const parts = template.split(/(@\w+)/g);
+    const pattern = parts.map((part,i) => i % 2 ? '([a-zA-Z_$][\\w$]*)' : part.replace(/[.*+?^$\{\}()|[\]\\]/g,'\\$&')).join('');
+    const hits = [...source.matchAll(new RegExp(pattern,'g'))];
+    if (hits.length !== 1) throw new Error(label + '接口未唯一匹配');
+    const hit = hits[0];
+    for (let i=1; i<hit.length; i++) {
+      const role = parts[i*2-1], name = hit[i];
+      if (bindings.has(role) && bindings.get(role) !== name) throw new Error(label + '接口引用不一致');
+      if (roles.has(name) && roles.get(name) !== role) throw new Error(label + '接口名称冲突');
+      bindings.set(role,name); roles.set(name,role);
+    }
+    return hit;
+  }
+  const bind = template => template.replace(/@\w+/g,role => {
+    const name = bindings.get(role);
+    if (!name || reserved.includes(name)) throw new Error(label + '接口被局部变量遮蔽');
+    return name;
+  });
+  return {match,bind};
+}
+
 /* AST adapter: hook the shared native run factory, NOT the obsolete per-set Gallery button. */
 function patchFodderBuyRun(source, parser) {
   if (typeof source !== 'string' || !source) throw new Error('核心脚本为空');
@@ -503,37 +529,75 @@ function patchFodderBuyRun(source, parser) {
     }
     const history = unique(/\.\.\.([\w$]+)\(o\.length,t\.previousLog\),running:!0,stopping:!1/g, native);
     unique(/let n=t\.filter\(\(o\)=>o\.ok\);return\{log:n,carried:n\.length,bought:n\.length,spent:n\.reduce\(\(o,r\)=>o\+r\.price,0\),order:Array\.from\(\{length:n\.length\+e\},\(o,r\)=>r\),results:new Map\(n\.map\(\(o,r\)=>\[r,"ok"\]\)\)/g, bodyOf(history[1]));
-    const runner = unique(/await ([\w$]+)\(o,\{prefs:n,leaveUnassigned:!!t\.leaveUnassigned,keepDuplicates:!!t\.keepDuplicates,isStopped:\(\)=>a\.stopping,report:\(i\)=>\{let l=a\.carried\+i\.index;/g, native);
+    const runner = unique(/await ([\w$]+)\(o,\{prefs:n,(run:a,buyerSurface:t\.buyerSurface,)?leaveUnassigned:!!t\.leaveUnassigned,keepDuplicates:!!t\.keepDuplicates,isStopped:\(\)=>a\.stopping,report:\(i\)=>\{let l=a\.carried\+i\.index;/g, native);
     unique(/a\.missed\.set\(i\.target\.resourceId,\{cap:i\.cap,why:i\.why\|\|"none"\}\),a\.results\.set\(l,"bad"\)/g, native);
     unique(/if\(t\.onBought\)t\.onBought\(i,l,d,c\)/g, native);
-    const buyer = bodyOf(runner[1]);
-    const cancel = unique(/let n=\(\)=>t\.isStopped\?\.\(\)\?"stopped":([\w$]+)\(\)\?"cancelled":null,o=t\.prefs\|\|([\w$]+)\(\)/g, buyer);
+    // The diagnostics build delegates through a surface observer. Follow that
+    // exact call chain so that we still patch only the shared buying loop.
+    const observed = !!runner[2];
+    let buyer = bodyOf(runner[1]);
+    if (observed) {
+      const delegate = unique(/^function [\w$]+\(e,t=\{\}\)\{return ([\w$]+)\(t\.buyerSurface,\(n\)=>([\w$]+)\(e,t,n\)\)\}$/g, buyer);
+      const observer = bodyOf(delegate[1]);
+      unique(/^async function [\w$]+\(e,t\)\{if\(![\w$]+\(e\)\)return t\(null\);/g, observer);
+      unique(/s=await t\(\{target\(\)/g, observer);
+      buyer = bodyOf(delegate[2]);
+      unique(/^async function [\w$]+\(e,t,n\)\{let o=/g, buyer);
+    }
+    const cancel = unique(observed
+      ? /let o=\(\)=>t\.isStopped\?\.\(\)\?"stopped":([\w$]+)\(\)\?"cancelled":null,r=t\.prefs\|\|([\w$]+)\(\)/g
+      : /let n=\(\)=>t\.isStopped\?\.\(\)\?"stopped":([\w$]+)\(\)\?"cancelled":null,o=t\.prefs\|\|([\w$]+)\(\)/g, buyer);
     if (cancel[2] !== getter.callee.name) throw new Error('购买设置与执行器不匹配');
-    const gallery = unique(/d=([\w$]+)\(i,\{previousLog:o\.run\?\.log,leaveUnassigned:!0,onBought:\(g\)=>[\w$]+\(r,Number\(g\.resourceId\)\),onChange:\(\)=>[\w$]+\(\)\}\);if\(o\.run=d,await d\.done,l!==o\.buyAt\)/g, source);
-    if (gallery[1] !== name) throw new Error('图鉴购买引擎与设置不匹配');
-    edit(gallery[0], gallery[0].replace('previousLog:', '__fgGallery:true,previousLog:'));
-    native = native.replace('prefs:n,leaveUnassigned:', '__fgSkipCoins:t.__fgGallery===true||t.__fgLatestBuy===true,prefs:n,leaveUnassigned:');
+    const gallery = unique(/d=([\w$]+)\(i,\{(buyerSurface:"gallery",)?previousLog:o\.run\?\.log,leaveUnassigned:!0,onBought:\(g\)=>[\w$]+\(r,Number\(g\.resourceId\)\),onChange:\(\)=>[\w$]+\(\)\}\);if\(o\.run=d,await d\.done,l!==o\.buyAt\)/g, source);
+    if (gallery[1] !== name || !!gallery[2] !== observed) throw new Error('图鉴购买引擎与设置不匹配');
+    edit(gallery[0], gallery[0].replace('{', '{__fgGallery:true,'));
+    native = native.replace(runner[0], () => runner[0].replace('prefs:n,', '__fgSkipCoins:t.__fgGallery===true||t.__fgLatestBuy===true,prefs:n,'));
     // Keep native reporting, pacing and stop conditions. A local cap beyond the balance or
     // an explicit EA "coins" refusal is terminal only for this version in this task.
-    const caps = unique(/let w=[\w$]+\(v\.price,o,[\w$]+\(v\.resourceId\)\),k=([\w$]+)\(\);if\(k!=null&&w\[0\]>k\)\{g="coins";break\}/g, buyer);
-    unique(/return [\w$]+\("COINS"\)/g, bodyOf(caps[1]));
-    unique(/if\(r\(\{phase:g\?"done":"between",index:y,target:v,cap:S,outcome:x\?"bought":g&&g!=="races"&&g!=="errors"\?"stopped":"skipped",why:x\?null:M/g, buyer);
-    unique(/let x=!1,S=w\[0\],P=0,q=!0,M="none";for\(let C=0;C<w\.length;C\+\+\)\{let E=w\[C\];if\(g=n\(\),g\)break;/g, buyer);
-    edit(caps[0], caps[0].replace('if(k!=null', 'if(!t.__fgSkipCoins&&k!=null'));
-    for (const condition of ['k!=null&&E>k', 'A.coins']) {
-      const anchor = 'if(' + condition + '){g="coins";break}';
-      if (!buyer.includes(anchor)) throw new Error('金币不足分支已变化');
-      edit(anchor, 'if(' + condition + '){if(t.__fgSkipCoins){M="coins";q=!1;S=E}else g="coins";break}');
+    const {match,bind} = fodderBindings(buyer, '图鉴购买', ['e','t']);
+    match('let @check=()=>t.isStopped?.()?"stopped":@cancel()?"cancelled":null,@prefs=t.prefs||@settings(),@report=typeof t.report==="function"?t.report:()=>{}');
+    const caps = match('let @caps=@prices(@target.price,@prefs,@limits(@target.resourceId)),@balance=@coins();if(@balance!=null&&@caps[0]>@balance){@stop="coins";break}');
+    unique(/return [\w$]+\("COINS"\)/g, bodyOf(bind('@coins')));
+    const loop = match('let @ok=!1,@last=@caps[0],@max=0,@empty=!0,@why="none"' + (observed ? ',@retried=!1' : '') +
+      ';for(let @i=0;@i<@caps.length;@i++){let @cap=@caps[@i];if(@stop=@check(),@stop)break;');
+    const bid = match('let @result=await @bid(@target.resourceId,@cap,@check' + (observed
+      ? ',@context);while(@result.refused||@result.lostRace&&!@retried){'
+      : ');if(@result.stopped)'));
+    const failed = match('if(@result.failed){@why="failed";break}');
+    const report = match('if(@report({phase:@stop?"done":"between",index:@index,target:@target,cap:@last,outcome:@ok?"bought":@stop&&@stop!=="races"&&@stop!=="errors"?"stopped":"skipped",why:@ok?null:@why,');
+    if (!(caps.index < loop.index && loop.index < bid.index && bid.index < failed.index && failed.index < report.index))
+      throw new Error('图鉴购买分支顺序已变化');
+    edit(caps[0], caps[0].replace('if(', 'if(!t.__fgSkipCoins&&'));
+    const skip = bind('@why="coins";@empty=!1;@last=@cap');
+    function skipCoins(condition, before, after) {
+      const anchor = bind('if(' + condition + '){@stop="coins";break}');
+      if (!buyer.slice(before.index,after.index).includes(anchor)) throw new Error('金币不足分支已变化');
+      edit(anchor, bind('if(' + condition + '){if(t.__fgSkipCoins){' + skip + '}else @stop="coins";break}'));
     }
-    const bid = unique(/let A=await ([\w$]+)\(v\.resourceId,E,n\);if\(A\.stopped\)/g, buyer);
-    const refusal = unique(/if\(Number\(g\)===([\w$]+)\)return\{coins:!0,code:g\}/g, bodyOf(bid[1]));
-    const code = ',' + refusal[1] + '=470;';
-    if (source.split(code).length !== 2) throw new Error('EA 余额不足响应已变化');
+    skipCoins('@balance!=null&&@cap>@balance', loop, bid);
+    const bidBody = bodyOf(bind('@bid'));
+    if (observed) {
+      const response = fodderBindings(bidBody, 'EA 购买响应');
+      response.match('@reply=await @observe(window.services.Item.bid(@item,@paid),@timeout),@log=@trace(@reply),@code=@reply?.success?0:@status(@reply,!0);');
+      response.match('if(@reply?.status==="timeout")return{stopped:"uncertain"};if(@race(@code))continue;@warn(@code,"bid");' +
+        'let @reason=@classify(@code);if(@reason)return{stopped:@reason};if(!@code||@code===408||@code===504)return{stopped:"uncertain"}');
+      unique(/return\{401:"session",458:"captcha",470:"coins",473:"pile",494:"locked"\}\[e\]/g, bodyOf(response.bind('@classify')));
+      const retry = match('if(@result=await @bid(@target.resourceId,@cap,@check,@context),@result.none)@result={lostRace:!0}');
+      const stop = match('if(@stop||@result.stopped){@stop||=@result.stopped;break}');
+      if (!(bid.index < retry.index && retry.index < stop.index && stop.index < failed.index)) throw new Error('购买停止分支已变化');
+      // A rejected bid must not trigger a second attempt by a project task.
+      edit(bid[0], bid[0] + bind('if(t.__fgSkipCoins&&@result.refused){@stop="refused";break}'));
+      edit(stop[0], bind('if(!@stop&&t.__fgSkipCoins&&@result.stopped==="coins"){' + skip + ';break}') + stop[0]);
+    } else {
+      skipCoins('@result.coins', bid, failed);
+      const refusal = unique(/if\(Number\(g\)===([\w$]+)\)return\{coins:!0,code:g\}/g, bidBody);
+      if (source.split(',' + refusal[1] + '=470;').length !== 2) throw new Error('EA 余额不足响应已变化');
+    }
     // A failed bid is ambiguous. Only failed searches, known races and explicit refusals may continue.
-    edit('if(A.failed){M="failed";break}', 'if(A.failed){M="failed";if(t.__fgSkipCoins)g="other";break}');
+    edit(failed[0], failed[0].replace('break}', () => bind('if(t.__fgSkipCoins)@stop="other";break}')));
     edit('t.why==="noPrice"&&e.noPrice?', 't.why==="coins"?"余额不足，已跳过":t.why==="noPrice"&&e.noPrice?');
-    const priceLabel = unique(/M\.ok\?([\w$]+)\(M\.price\):r\.notFoundUpTo\(\1\(M\.cap\)\)/g, source)[0];
-    edit(priceLabel, priceLabel.replace(':r.notFoundUpTo', ':M.why==="coins"?"余额不足，已跳过":r.notFoundUpTo'));
+    const priceLabel = unique(/([\w$]+)\.ok\?([\w$]+)\(\1\.price\):r\.notFoundUpTo\(\2\(\1\.cap\)\)/g, source);
+    edit(priceLabel[0], priceLabel[0].replace(':r.notFoundUpTo', () => ':' + priceLabel[1] + '.why==="coins"?"余额不足，已跳过":r.notFoundUpTo'));
     // The core now keeps Gallery and cancellation state private. Expose read-only access
     // for the existing picker and FUTTO's task interlock, without creating a second Gallery.
     const state = unique(/function ([\w$]+)\(\)\{let e=([\w$]+);if\(e\.gallery\)\{if\(!e\.gallery\.missed\)/g, source);
@@ -687,18 +751,15 @@ function patchFodderGalleryBridge(source, parser) {
 /* Filter the native single-card list before pagination. Goal plans keep their original IDs. */
 function patchFodderScoreCandidates(source, parser) {
   if (source.includes('window.__fodder=Object.freeze({get gallery()')) {
-    function unique(pattern) {
-      const matches = [...source.matchAll(pattern)];
-      if (matches.length !== 1) throw new Error('提升分数原生候选接口未唯一匹配');
-      return matches[0];
-    }
-    const start = unique(/E=[\w$]+\(n,c\),A=new Map\(o\.map\(\(X\)=>\[X\.id,X\]\)\),_=b\?g\.ids:\[\],I=_\.length\?_:(?:e\.goal\?\[\]:o\.map\(\(X\)=>X\.id\)),L=e\.ptsShown\|\|([\w$]+)/g);
-    const middle = unique(/ot=_\.length\?null:[\w$]+\(i,V,\{byUp:A,price:E,picked:Q,grouped:!1\}\)/g);
-    const end = unique(/limit:L,moreLabel:!_\.length&&I\.length>L\?[\w$]+\("gallery\.showMore"\):null,onMore:\(\)=>\{e\.ptsShown=L\+([\w$]+),([\w$]+)\(\)\}\}\}/g);
-    if (start[1] !== end[1] || start.index >= middle.index || middle.index >= end.index || source.includes('window.__fodderScoreCandidates='))
+    const {match,bind} = fodderBindings(source,'提升分数原生候选',['e','o','n','c','L']);
+    const start = match('@price=@prices(n,c),@byUp=new Map(o.map((@row)=>[@row.id,@row])),@ids=b?g.ids:[],@list=@ids.length?@ids:e.goal?[]:o.map((@row)=>@row.id),L=e.ptsShown||@page');
+    const middle = match('@rows=@ids.length?null:@build(i,@visible,{byUp:@byUp,price:@price,picked:@picked,grouped:!1})');
+    const end = match('limit:L,moreLabel:!@ids.length&&@list.length>L?@label("gallery.showMore"):null,onMore:()=>{e.ptsShown=L+@page,@refresh()}}}');
+    if (start.index >= middle.index || middle.index >= end.index || source.includes('window.__fodderScoreCandidates='))
       throw new Error('提升分数原生候选接口未唯一匹配');
-    const output = source.replace(start[0], () => start[0].replace('o.map((X)=>X.id)', 'o.filter(X=>e.selected.includes(X.id)||(Number.isSafeInteger(E.get(X.id))&&E.get(X.id)>=window.__fodderLatestCards.scoreMinimum())).map(X=>X.id)'))
-      .replace(end[0], () => end[0] + 'window.__fodderScoreCandidates=Object.freeze({refresh:()=>' + end[2] + '()});');
+    const filter = bind('o.filter(@row=>e.selected.includes(@row.id)||(Number.isSafeInteger(@price.get(@row.id))&&@price.get(@row.id)>=window.__fodderLatestCards.scoreMinimum())).map(@row=>@row.id)');
+    const output = source.replace(start[0], () => start[0].replace(bind('o.map((@row)=>@row.id)'), () => filter))
+      .replace(end[0], () => end[0] + bind('window.__fodderScoreCandidates=Object.freeze({refresh:()=>@refresh()});'));
     parser.parse(output, {ecmaVersion:'latest'});
     return output;
   }
@@ -995,7 +1056,10 @@ function patchFodderPurchaseListing(source, parser) {
   const search = match(/async function ([\w$]+)\(e,t\)\{let n=Number\(t&&t\.ceiling\)>0\?Math\.floor\(Number\(t\.ceiling\)\):0;if\(!window\.services\|\|!window\.services\.Item\)throw Error\("EA services unavailable"\);try\{window\.services\.Item\.clearTransferMarketCache\(\)\}/g);
   const searchBody = declaration(search[0]);
   const modern = source.includes('window.__fodder=Object.freeze({get gallery()');
-  const criteria = match(/([ro])\.defId=\[Number\(e\)\],\1\.count=[\w$]+,\1\.disableOverrides=!0/g, searchBody);
+  const observed = modern && source.includes('__fgGallery:true,buyerSurface:"gallery"');
+  const criteria = match(observed
+    ? /(o)\.defId=\[Number\(e\)\],t\?\.maxBid>0\)o\.maxBid=t\.maxBid;if\(o\.count=[\w$]+,o\.disableOverrides=!0/g
+    : /([ro])\.defId=\[Number\(e\)\],\1\.count=[\w$]+,\1\.disableOverrides=!0/g, searchBody);
   match(/[\w$]+\.filter\(\(([\w$]+)\)=>\1&&\1\.definitionId===Number\(e\)\)/g, searchBody);
   match(modern ? /return\{lowest:[\w$]+,item:[\w$]+,prices:[\w$]+,offers:[\w$]+,complete:[\w$]+,copies:[\w$]+\}/g :
     /return\{lowest:[\w$]+,item:[\w$]+,prices:[\w$]+,offers:[\w$]+,listings:[\w$]+,complete:[\w$]+(?:,copies:[\w$]+)?\}/g, searchBody);
@@ -1005,7 +1069,8 @@ function patchFodderPurchaseListing(source, parser) {
   const listing = match(/await ([\w$]+)\(window\.services\.Item\.list\([\w$]+,([\w$]+)\.start,\2\.buyNow,[\w$]+\),/g);
   const priceRange = match(/await ([\w$]+)\(window\.services\.Item\.requestMarketData\([\w$]+\),/g);
   if (listing[1] !== observe || priceRange[1] !== observe) throw new Error('图鉴自动挂牌 EA 响应接口已变化');
-  match(/if\(([\w$]+)&&\1\.success\)return\{bought:!0,item:[\w$]+,price:[\w$]+,proven:/g);
+  match(observed ? /S\?\.success\)return o\.refused=!1,\{bought:!0,item:v,price:y,proven:/g
+    : /if\(([\w$]+)&&\1\.success\)return\{bought:!0,item:[\w$]+,price:[\w$]+,proven:/g);
   unique(modern ? 'if(t.onBought)t.onBought(i,l,d,c)' : 'if(t.onBought)t.onBought(s,l,c)');
   unique('=[3600,10800,21600,43200,86400,259200]');
   const pace = match(/function ([\w$]+)\(e\)\{let t=(window\.__fodder|[\w$]+)\.marketGate=\2\.marketGate\|\|\{queue:Promise\.resolve\(\),lastAt:0\}/g)[1];
@@ -1021,10 +1086,14 @@ function patchFodderPurchaseListing(source, parser) {
     const settings = match(/function ([\w$]+)\(e\)\{let t=([\w$]+)\(\);if\(!t\.settings\)return null;let n=t\.selected\.map\(\(o\)=>[\w$]+\(e,o\)\)\.filter\(\(o\)=>o&&!o\.collected&&o\.price>0\)\.map\(\(o\)=>\(\{resourceId:o\.id,price:o\.price,name:o\.name\}\)\);return ([\w$]+\(n\))\}/g);
     if (setup[1] !== settings[2] || match(/run:o\.run,settings:([\w$]+)\(n\),market:/g)[1] !== settings[1])
       throw new Error('图鉴购买设置入口已变化');
-    const run = match(/d=[\w$]+\(i,\{__fgGallery:true,previousLog:o\.run\?\.log,leaveUnassigned:!0,onBought:/g, declaration(setup[0]))[0];
+    const run = match(/d=[\w$]+\(i,\{__fgGallery:true,(?:buyerSurface:"gallery",)?previousLog:o\.run\?\.log,leaveUnassigned:!0,onBought:/g, declaration(setup[0]))[0];
     const view = match(/function [\w$]+\(\{settings:e,run:t,count:n,total:o,labels:r,onChange:a,onBack:s,note:i\}\)\{([\w$]+)\("tokens"\),\1\("gallery"\);let l=!!\(t&&t\.running\)/g);
     const summary = match(/([\w$]+)\("div",\{class:"fdk-gl-buy-sum",children:/g, declaration(view[0]));
-    const bought = match(/try\{if\(t\.onBought\)t\.onBought\(v,A\.item,A\.price,_\)\}catch\(I\)\{[\w$]+\.warn\("onBought handler failed",I\)\}x=!0;break/g)[0];
+    const callback = fodderBindings(source, '图鉴自动挂牌', ['t','n']);
+    callback.match(observed ? 'let @result=await @bid(@target.resourceId,@cap,o,@context);while(@result.refused||@result.lostRace&&!@retried){'
+      : 'let @result=await @bid(@target.resourceId,@cap,n);if(@result.stopped)');
+    callback.match('if(@result.failed){@why="failed";if(t.__fgSkipCoins)@stop="other";break}');
+    const bought = callback.match('try{if(t.onBought)t.onBought(@target,@result.item,@result.price,@route)}catch(@err){@log.warn("onBought handler failed",@err)}@ok=!0;break')[0];
     unique('if(t&&typeof t.stop==="function"&&t.stop())break;' + request[0]);
     replace(settings[0], settings[0].replace('return ' + settings[3], 'return {...' + settings[3] + ',__fgGalleryListing:true}'));
     replace(setup[0], 'window.__fodderPurchaseListing=(' + createFodderPurchaseListing.toString() + ')(window,{' +
@@ -1037,7 +1106,7 @@ function patchFodderPurchaseListing(source, parser) {
     replace(run, run.replace('leaveUnassigned:', '__fgListing:autoList,leaveUnassigned:'));
     replace(summary[0], 'e.__fgGalleryListing?' + summary[1] + '("fieldset",{"data-fg-native-list":"",class:"fdk-gl-buy-row",disabled:l,ref:window.__fodderPurchaseListing.mount}):null,' + summary[0]);
     replace('isStopped:()=>a.stopping,report:(i)=>', '__fgListing:t.__fgListing,isStopped:()=>a.stopping||(t.__fgListing&&!t.__fgListing.active()),report:(i)=>');
-    replace(bought, bought.replace('x=!0;', 'if(t.__fgListing&&!await t.__fgListing.afterBought(v,A.item,A.price,t.isStopped))g="listing";x=!0;'));
+    replace(bought, bought.replace(callback.bind('@ok=!0;'), () => callback.bind('if(t.__fgListing&&!await t.__fgListing.afterBought(@target,@result.item,@result.price,t.isStopped))@stop="listing";@ok=!0;')));
     parser.parse(source, parseOptions);
     return source;
   }
@@ -1080,16 +1149,20 @@ function patchFodderGalleryTab(source, parser) {
   if (!source.includes('parentTabId') || source.includes(tabId)) return { source };
   const options = { ecmaVersion: 'latest', sourceType: 'script' };
   if (source.includes('window.__fodder=Object.freeze({get gallery()')) {
-    const anchors = ['var el="fodder-gg-nav-tab"', 'tce="fodder-gg-gallery-screen"',
-      'sx=()=>gG||(gG=tl({ns:"gallery",parentTabId:el,screenId:tce,label:ace,ariaLabel:()=>p("gallery.title")',
-      'function tl(e){let t={}', 'mountTab:w,open:g,close:f,rerender:b,syncChrome:y,installDismiss:v,isOpen:d',
-      'function kG(){sx().syncChrome(),ax()', 'je(kG,{id:"gallery",online:!0,ids:["fodder-gg-gallery-screen"]})'];
-    if (!anchors.every(s => source.split(s).length === 2)) throw new Error('图鉴侧栏结构已变化');
+    const {match,bind} = fodderBindings(source,'图鉴侧栏',['label']);
+    match('var @nav="fodder-gg-nav-tab"');
+    match('@screen="fodder-gg-gallery-screen"');
+    const config = match('@get=()=>@view||(@view=@factory({ns:"gallery",parentTabId:@nav,screenId:@screen,label:@title,ariaLabel:()=>@translate("gallery.title")')[0];
+    const factory = bind('function @factory(e){let t={}');
+    const api = match('mountTab:@mount,open:@open,close:@close,rerender:@render,syncChrome:@sync,installDismiss:@dismiss,isOpen:@isOpen');
+    if (source.split(factory).length !== 2 || source.indexOf(factory) > api.index) throw new Error('图鉴侧栏结构已变化');
+    const refresh = match('function @refresh(){@get().syncChrome(),@update()')[0];
+    const feature = match('@register(@refresh,{id:"gallery",online:!0,ids:["fodder-gg-gallery-screen"]})')[0];
     const html = '<span class="fodder-gg-tab-icon"><svg class="fodder-gg-tab-logo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 7h8M8 11h8M8 15h5"/></svg></span>';
-    const output = source.replace(anchors[2], anchors[2].replace('parentTabId:el',
-      'tabId:"fodder-gg-gallery-tab",tabHtml(){const label=document.createElement("span");label.className="fodder-gg-tab-label";label.textContent=p("gallery.title");return ' + JSON.stringify(html) + '+label.outerHTML}'))
-      .replace(anchors[5], 'function kG(){sx().mountTab(),sx().syncChrome(),ax()')
-      .replace(anchors[6], anchors[6].replace('ids:[', 'ids:["fodder-gg-gallery-tab",'));
+    const tab = bind('tabId:"fodder-gg-gallery-tab",tabHtml(){const label=document.createElement("span");label.className="fodder-gg-tab-label";label.textContent=@translate("gallery.title");return ' + JSON.stringify(html) + '+label.outerHTML}');
+    const output = source.replace(config, () => config.replace(bind('parentTabId:@nav'), () => tab))
+      .replace(refresh, () => bind('function @refresh(){@get().mountTab(),@get().syncChrome(),@update()'))
+      .replace(feature, () => feature.replace('ids:[', 'ids:["fodder-gg-gallery-tab",'));
     parser.parse(output, options);
     return {source:output};
   }
@@ -1181,22 +1254,7 @@ function patchFodderGalleryTab(source, parser) {
 // from setPacks, never infer a purchase target from the translated title or quantity badge.
 function patchFodderPackStack(source, parser) {
   if (source.includes('__fgPackBatch.mount(')) throw new Error('批量开包接口重复接入');
-  // Minifiers rename shared bindings between releases. Only accept a consistent
-  // one-to-one rename across definitions, native consumers and the hook.
-  const bindings = new Map();
-  function match(template) {
-    const parts = template.split(/(@\w+)/g);
-    const pattern = parts.map((part,i) => i % 2 ? '([a-zA-Z_$][\\w$]*)' : part.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('');
-    const hits = [...source.matchAll(new RegExp(pattern,'g'))];
-    if (hits.length !== 1) throw new Error('批量开包接口未唯一匹配');
-    const hit = hits[0];
-    for (let i=1; i<hit.length; i++) {
-      const role = parts[i*2-1];
-      if (bindings.has(role) && bindings.get(role) !== hit[i]) throw new Error('批量开包接口引用不一致');
-      bindings.set(role,hit[i]);
-    }
-    return hit;
-  }
+  const {match,bind} = fodderBindings(source,'批量开包',['e','n','o','r','a','s','i','__fgP']);
   const anchors = [
     'function @key(e){return e.id+"_"+(e.tradable?"T":"U")}',
     'var @current=(e=@store())=>e&&e.getPacks("mypacks")||[];',
@@ -1212,16 +1270,11 @@ function patchFodderPackStack(source, parser) {
     throw new Error('批量开包接口顺序已改变');
   match('if(!e||@hidden().has(@key(e))||typeof e.open!=="function")');
   match('function @open(e){try{if(!e)return;let t=Object.getPrototypeOf(e);if(!t||typeof t.open!=="function"||t.open===@prior)return;@prior=@hook("packs",t,"open",(n)=>function(){let o=this,r=!!@state.openingViaFlow');
-  match('t.isStopped?.()?"stopped":@cancel()?"cancelled":null,o=t.prefs||');
+  match('t.isStopped?.()?"stopped":@cancel()?"cancelled":null,@prefs=t.prefs||');
   const store = match('function @store(){let e=@find(@isStore);return e?@model(e):null}');
   match('@isStore=(e)=>{let t=@model(e);return!!t&&typeof t.getPacks==="function"}');
   match('function @find(e){try{let t=@ea.getAppMain(),n=new Set,o=[]');
-  if (new Set(bindings.values()).size !== bindings.size) throw new Error('批量开包接口名称冲突');
-  const bind = template => template.replace(/@\w+/g,role => {
-    const name = bindings.get(role);
-    if (!name || ['e','n','o','r','a','s','i','__fgP'].includes(name)) throw new Error('批量开包接口被局部变量遮蔽');
-    return name;
-  });
+
   // Returning from a manual opening can leave several Store controllers in the
   // navigation tree. The inventory lookup AND native post-open removal must agree.
   if (source.includes('__fgStoreFor') || store.index >= anchors[0].index) throw new Error('组合包页面接口已改变');
@@ -1894,7 +1947,7 @@ function createFodderPackBatch(w) {
  */
 function createFodderLatestCards(w, channel) {
   'use strict';
-  const d = w.document, YEAR = 27, VERSION = '0.9.0';
+  const d = w.document, YEAR = 27, VERSION = '0.9.2';
   const MAX_PER_CARD = 20, MAX_TOTAL_COPIES = 100, RETRY_INTERVAL = 5 * 60 * 1000;
   const LIST_URL = `https://www.futbin.com/${YEAR}/squads`;
   const FODDER_SOURCE = `https://www.futbin.com/${YEAR}/squad-building-challenges/cheapest-item-score`;
@@ -2402,7 +2455,7 @@ function createFodderLatestCards(w, channel) {
     const banner = picker.querySelector('.fgnew-bridge-status');
     const ready = bridgeReady && (mode !== 'gallery' || !!w.__fodderGalleryBridge);
     const failure = mode === 'gallery' && galleryError ? '自由选购接入失败：' + galleryError + '。请更新脚本后刷新页面。'
-      : bridgeError ? '购买接口未接入：' + bridgeError + '。收藏馆原功能不受影响。' : '';
+      : bridgeError ? '购买接口未接入：' + bridgeError + '。已暂停购买，未下单。' : '';
     if (banner) { banner.hidden = ready; setText(banner, failure || '正在连接原购买组件，尚不能开始购买…'); }
     const list = Array.from(selected.values());
     const copies = list.reduce((sum, c) => sum + selectedQuantity(c.resourceId), 0);
@@ -9851,7 +9904,7 @@ return module.exports;
     }
     if (patched) retry.ready();
     if (window.__fodderLatestBridge) latest.ready();
-    else if (!patched) latest.unavailable('原购买引擎未接入，请检查循环功能提示');
+    else if (!patched) latest.unavailable('Fodder 在线购买组件与增强版 ' + retry.status().version + ' 不兼容，请更新增强版并刷新 EA 页面');
   } catch (error) {
     retry.unavailable(error); latest.unavailable(error);
     console.warn('[Fodder 弹窗循环] 加载失败', error);

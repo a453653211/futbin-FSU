@@ -289,7 +289,7 @@ async function checkLatestGalleryList(page) {
     await page.unroute('**/public?**');
     console.log('PASS five latest versions including normal/Holo van de Ven plus PSG Mendes in one six-row purchase preview');
 }
-async function bootScripts(page) {
+async function bootScripts(page, {expectBuyFailure = false} = {}) {
     await page.addScriptTag({ path: require.resolve('lodash/lodash.js') });
     await page.evaluate(installEaMocks, prototypes);
     await page.evaluate(({bundleUrl, version, bundle, names}) => {
@@ -321,6 +321,10 @@ async function bootScripts(page) {
     assert.equal(await page.evaluate(() => !!window.events?.smartSbcFill), true);
     await page.addScriptTag({ content: oao });
     await page.addScriptTag({ content: fodder });
+    if (expectBuyFailure) {
+        await page.waitForFunction(() => window.__fodderGalleryRetry5m?.status().error.includes('图鉴购买接口未唯一匹配'));
+        return;
+    }
     await page.waitForFunction(() => window.__fodderLatestCards?.status().ready, null, { timeout: 10000 });
 }
 

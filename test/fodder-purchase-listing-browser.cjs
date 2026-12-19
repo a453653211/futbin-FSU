@@ -4,37 +4,53 @@ const { functions } = require('./helpers.cjs');
 
 // Exercise the hosted purchase loop, risk handoff and native settings component with offline EA services.
 module.exports = async function checkPurchaseListing(browser, installer, core, bootScripts, eaURL, publicBody) {
-    const helpers = functions(installer, ['createFodderPurchaseListing', 'fodderListingPrices', 'patchFodderPurchaseListing']);
-    const patch = Function(Object.values(helpers).join('\n') + ';return patchFodderPurchaseListing')();
+    const helpers = functions(installer, ['fodderBindings', 'createFodderPurchaseListing', 'fodderListingPrices',
+        'patchFodderPurchaseListing','patchFodderBuyRun','patchFodderPackStack','patchFodderScoreCandidates']);
+    const {patchFodderPurchaseListing:patch,patchFodderBuyRun:buyPatch,patchFodderPackStack:stackPatch,
+        patchFodderScoreCandidates:scorePatch} = Function(Object.values(helpers).join('\n') + ';return {' + Object.keys(helpers).join(',') + '}')();
     const modern = core.includes('window.FODDER_GG_VERSION="2.0.0"');
-    const anchor = core.match(/try\{if\(t\.onBought\)t\.onBought\([\w$]+,[\w$]+\.item,[\w$]+\.price(?:,_)?\)\}catch\(([\w$]+)\)\{[\w$]+\.warn\("onBought handler failed",\1\)\}[kx]=!0;break/)?.[0];
+    const observed = modern && core.includes('run:a,buyerSurface:t.buyerSurface,leaveUnassigned:!!t.leaveUnassigned');
+    const rebuilt = modern && core.includes('U_(["UTSearchCriteriaDTO","UTDefaultActionPanelView"]).then(fY,');
+    const anchor = core.match(/try\{if\(t\.onBought\)t\.onBought\([\w$]+,[\w$]+\.item,[\w$]+\.price(?:,[\w$]+)?\)\}catch\(([\w$]+)\)\{[\w$]+\.warn\("onBought handler failed",\1\)\}[kxP]=!0;break/)?.[0];
     assert.ok(anchor, 'hosted purchase callback');
     const changedAnchor = anchor.replace('onBought handler failed', 'changed callback');
-    const buyPatch = Function('return ' + functions(installer, ['patchFodderBuyRun']).patchFodderBuyRun)();
+
     const prepared = modern ? buyPatch(core, acorn).source : core;
     if (modern) {
-        const stackPatch = Function('return ' + functions(installer, ['patchFodderPackStack']).patchFodderPackStack)();
-        assert.throws(() => stackPatch(core.replace('Mn.packView=this,Mn.packSetArgs=r',''), acorn), /未唯一匹配/);
-        assert.throws(() => stackPatch(core + '/*' + 'var cp=(e=Es())=>e&&e.getPacks("mypacks")||[];' + '*/', acorn), /未唯一匹配/);
-        assert.throws(() => stackPatch(core.replace('let d=Co(l),c=s.get(d)', 'let d=Other(l),c=s.get(d)'),acorn),/引用不一致/);
-        assert.throws(() => stackPatch(core.replace('let r=TU(e,o.id,!!o.tradable)','let r=TU(e,o.id,!o.tradable)'),acorn),/未唯一匹配/);
-        const renamed = core.replace(/\b(Co|cp|TU|Es|os|Mn|Je|qae|Iae|AU|j4|Ie|Im|XV|FE|oe)\b/g,'renamed_$1');
-        const scorePatch = Function('return ' + functions(installer, ['patchFodderScoreCandidates']).patchFodderScoreCandidates)();
+        const names = observed
+            ? {state:'Un',current:'jp',store:'ja',tile:'P3',key:'_o',hidden:'Lr',cancel:'Ee',fmt:'Me',row:'q',bid:'L'}
+            : rebuilt
+            ? {state:'jn',current:'Fp',store:'da',tile:'o3',key:'wo',hidden:'_r',cancel:'Ee',fmt:'_e',row:'q',bid:'T'}
+            : {state:'Mn',current:'cp',store:'Es',tile:'TU',key:'Co',hidden:'os',cancel:'Je',fmt:'Ie',row:'M',bid:'A'};
+        const {state,current,store,tile,key,hidden,cancel,fmt,row,bid} = names;
+        assert.throws(() => stackPatch(core.replace(state+'.packView=this,'+state+'.packSetArgs=r',''), acorn), /未唯一匹配/);
+        assert.throws(() => stackPatch(core + '/*var '+current+'=(e='+store+'())=>e&&e.getPacks("mypacks")||[];*/', acorn), /未唯一匹配/);
+        assert.throws(() => stackPatch(core.replace('let d='+key+'(l),c=s.get(d)', 'let d=Other(l),c=s.get(d)'),acorn),/引用不一致/);
+        assert.throws(() => stackPatch(core.replace('let r='+tile+'(e,o.id,!!o.tradable)','let r='+tile+'(e,o.id,!o.tradable)'),acorn),/未唯一匹配/);
+        const renamed = core.replace(new RegExp('\\b('+[state,current,store,tile,key,hidden,cancel,fmt,'oe'].join('|')+')\\b','g'),'renamed_$1');
         const updated = scorePatch(buyPatch(renamed,acorn).source,acorn);
         assert.ok(updated.includes('refresh:()=>renamed_oe()'));
-        assert.ok(updated.includes('M.ok?renamed_Ie(M.price):M.why==="coins"'));
+        assert.ok(updated.includes(row+'.ok?renamed_'+fmt+'('+row+'.price):'+row+'.why==="coins"'));
         assert.doesNotThrow(() => patch(updated,acorn));
         const mounted = stackPatch(updated,acorn);
-        assert.ok(mounted.includes('tile:renamed_TU,current:renamed_cp,hidden:__fgP=>renamed_os().has(renamed_Co(__fgP)),busy:()=>renamed_Mn.openingViaFlow||renamed_Je()'));
+        assert.ok(mounted.includes('tile:renamed_'+tile+',current:renamed_'+current+',hidden:__fgP=>renamed_'+hidden+'().has(renamed_'+key+'(__fgP)),busy:()=>renamed_'+state+'.openingViaFlow||renamed_'+cancel+'()'));
         assert.throws(() => stackPatch(mounted,acorn),/重复接入/);
         assert.throws(() => buyPatch(core.replace('carried:n.length', 'carried:0'), acorn), /未唯一匹配/);
-        assert.throws(() => buyPatch(core.replace('if(A.coins)', 'if(A.unknown)'), acorn), /分支已变化/);
+        if (observed) {
+            for (const [from,to] of [['470:"coins"','470:"other"'],['buyerSurface:"gallery",previousLog','previousLog'],
+                ['(n)=>nee(e,t,n)','(n)=>nee(e,n,t)'],['h||=L.stopped','h=L.stopped'],['S?.status==="timeout"','S?.status==="ignored"']]) {
+                assert.throws(() => buyPatch(core.replace(from,to),acorn), /未唯一匹配|不匹配/, from);
+            }
+        } else assert.throws(() => buyPatch(core.replace('if('+bid+'.coins)', 'if('+bid+'.unknown)'), acorn), /分支已变化/);
+        assert.throws(() => buyPatch(core.replace('if('+bid+'.failed){','if(otherBid.failed){'), acorn), /引用不一致/);
     }
     assert.doesNotThrow(() => patch(prepared, acorn));
     assert.throws(() => patch(prepared.replace(anchor, changedAnchor), acorn), /未唯一匹配/);
     assert.throws(() => patch(prepared + '/*' + anchor + '*/', acorn), /未唯一匹配/);
     const current = core.includes('$O(),vJ(),eY(),Jq(),_j(),nF(),BU(),MR(),lJ(),GF(),wM(Gp),xJ(),rq()');
     const hostedStartup = {
+        '2.0.0-observer':'kq(["UTSearchCriteriaDTO","UTDefaultActionPanelView"]).then(zY,(e)=>console.warn("[fodder-v2]",e.message))',
+        '2.0.0-rebuild':'U_(["UTSearchCriteriaDTO","UTDefaultActionPanelView"]).then(fY,(e)=>console.warn("[fodder-v2]",e.message))',
         '2.0.0':'DN(["UTSearchCriteriaDTO","UTDefaultActionPanelView"]).then(_K,(e)=>console.warn("[fodder-v2]",e.message))',
         '1.3.26':'tO(),ZJ(),MY(),i5(),Uj(),h4(),J3(),V5(),VJ(),rD(),EO(Qp),nQ(),uq()',
         '1.3.28':'SO(),NQ(),cJ(),TR(),cV(),B4(),vU(),c5(),yQ(),CD(),YO(Zp),LQ(),Bq()'
@@ -51,7 +67,14 @@ module.exports = async function checkPurchaseListing(browser, installer, core, b
         : 'WO(),mJ(),X$(),$q(),xj(),eF(),qU(),AR(),iJ(),VF(),yL(Hp),vJ(),tq()');
     assert.equal(core.split(startup).length, 2);
     const hostedMocks = {
+        '2.0.0-observer':{ init:'CY', gate:'ia', wait:'Mb', risk:'$y', balance:'n1', buy:'rO', state:'G',
+            mount:'qe', gallery:'k9', update:'oe', delay:'be', cancelState:'pr', find:'nt', hook:'T3', reset:'delete lf.gallery;yS',
+            suppress:'b2({press:U});jr=()=>true;Vs=()=>true;Nh=async()=>{};fn=async()=>{};Za=()=>{};' },
+        '2.0.0-rebuild':{ init:'ZQ', gate:'ds', wait:'nS', risk:'Hy', balance:'GC', buy:'CX', state:'V',
+            delay:'he', cancelState:'ur', find:'nt', hook:'r3', reset:'delete tf.gallery;eS',
+            mount:'Oe', gallery:'Y7', update:'oe', suppress:'zL({press:j});Rr=()=>true;zs=()=>true;Sh=async()=>{};cn=async()=>{};Ka=()=>{};he=async()=>{};' },
         '2.0.0':{ init:'hK', gate:'Ja', wait:'y0', risk:'dy', balance:'oC', buy:'V$', state:'H',
+            delay:'Be', cancelState:'sr', find:'tt', hook:'AU', reset:'delete Np.gallery;h0',
             mount:'Fe', gallery:'yG', update:'oe', suppress:'SK();LM({press:U});Er=()=>true;xs=()=>true;Gm=async()=>{};nn=async()=>{};Zn=()=>{};bt=()=>{};Te=async()=>{};' },
         '1.3.26':{ init:'ZJ', gate:'_a', wait:'hk', risk:'J0', balance:'K0', buy:'kq', state:'Z',
             mount:'Dt', gallery:'XA', update:'fe', suppress:'hr=()=>{}; lr=async()=>{}; ko=()=>true; ba=()=>{}; VO=()=>{};' },
@@ -65,7 +88,7 @@ module.exports = async function checkPurchaseListing(browser, installer, core, b
             suppress:`ys=()=>true; wo=async()=>{}; ${current ? 'Ip' : 'Cp'}=async()=>{}; fa=()=>{}; ${current ? 'qM' : 'LL'}=()=>{}; pr=()=>{};`
     };
     const quotes = hosted ? `
-        Be=async()=>{};
+        ${mock.delay || 'Be'}=async()=>{};
         services.Item.clearTransferMarketCache=()=>{};
         services.Item.searchTransferMarket=(criteria,page)=>{
             const [id]=criteria.defId;
@@ -74,7 +97,7 @@ module.exports = async function checkPurchaseListing(browser, installer, core, b
             if(!criteria.maxBuy)trace.push("quote:"+id);
             if(window.stopDuringQuote){
                 window.quoteRequests++;
-                ${modern ? "sr.on=true;" : "__fodder.cancel.on=true;"}
+                ${modern ? mock.cancelState+".on=true;" : "__fodder.cancel.on=true;"}
             }
             const price=Math.min(window.live||1100,criteria.maxBuy||Infinity);
             const offer=(version,bin,tradeId)=>({definitionId:version,getAuctionData:()=>({buyNowPrice:bin,tradeId})});
@@ -90,18 +113,31 @@ module.exports = async function checkPurchaseListing(browser, installer, core, b
         ${mock.risk}=async()=>{trace.push("risk");return consent}; ${mock.balance}=()=>window.coins??null;
         window.ItemPile.PURCHASED=6; repositories.Item.setDirty=()=>{};
         window.UTCurrencyInputControl={PRICE_TIERS:[{min:10000,inc:250},{min:1000,inc:100},{min:0,inc:50}]};
-        ${mock.buy}=async id=>{
-            if(id===101&&window.rejectFirst){trace.push("rejected:"+id);return {[window.rejectFirst]:true}}
+        const nativeBid=${mock.buy};
+        ${observed ? 'nO=()=>0;' : ''}
+        ${mock.buy}=async (id,...args)=>{
+            if(id===101&&window.rejectFirst){
+                if(${observed}){
+                    const status={coins:470,throttled:429,failed:500,refused:403,uncertain:"timeout",captcha:458,session:401,pile:473,locked:494}[window.rejectFirst];
+                    services.Item.bid=item=>{
+                        trace.push("rejected:"+item.definitionId);
+                        return observe({success:false,status});
+                    };
+                    return nativeBid(id,...args);
+                }
+                trace.push("rejected:"+id);
+                return {[window.rejectFirst]:true}
+            }
             if(id===102&&window.pauseSecondBuy)await new Promise(resolve=>window.releaseSecondBuy=resolve);
             const item={id:31+won.length,definitionId:id,tradable:true,isPlayer:()=>true,getPriceLimits:()=>({minimum:150,maximum:10000}),hasPriceLimits:()=>true};
             won.push(item);trace.push("buy:"+id);return {bought:true,price:700,item};
         };
-        ${modern ? 'window.installPackHook=controller=>{tt=predicate=>[{getView:()=>null,viewmodel:{getPacks:()=>[]}},controller].find(predicate);if(!AU())throw Error("pack hook failed")};' : ''}
+        ${modern ? 'window.installPackHook=controller=>{'+mock.find+'=predicate=>[{getView:()=>null,viewmodel:{getPacks:()=>[]}},controller].find(predicate);if(!'+mock.hook+'())throw Error("pack hook failed")};' : ''}
         ${quotes}
         services.Item.requestUnassignedItems=()=>observe({success:true,response:{items:won}});
         services.Item.list=(item,start,bin,seconds)=>{trace.push([item.id,item.definitionId,start,bin,seconds]);return observe({success:true})};
         window.nativeGallery=()=>{
-            ${modern ? "delete Np.gallery;h0={id:String(services.User.getUser().getSelectedPersona().id),hash:'test'};" : "delete __fodder.gallery;"}
+            ${modern ? mock.reset+"={id:String(services.User.getUser().getSelectedPersona().id),hash:'test'};" : "delete __fodder.gallery;"}
             const gallery=${mock.state}(), cards=[{id:101,name:"First"},{id:102,name:"Second"}];
             Object.assign(gallery,{index:[],topTab:"cats",personaAsked:true,plansAsked:true,foKnown:new Set(),
                 levels:[{level:10,points:100}],cardInfo:new Map(cards.map(c=>[c.id,{name:c.name,rating:85}])),
@@ -116,7 +152,7 @@ module.exports = async function checkPurchaseListing(browser, installer, core, b
         document.body.append(nav);`);
     const page = await browser.newPage();
     page.setDefaultTimeout(10000);
-    let servedCore = offline;
+    let servedCore = offline, expensiveCards = false;
     const diagnostics = [];
     page.on('pageerror', error => diagnostics.push(error.message));
     page.on('console', msg => { if (['warning','error'].includes(msg.type())) diagnostics.push(msg.text()); });
@@ -126,7 +162,16 @@ module.exports = async function checkPurchaseListing(browser, installer, core, b
             if (url.href === eaURL) return route.fulfill({ body:'<!doctype html><body></body>', contentType:'text/html' });
             if (url.href === 'https://fodder.gg/client.core.js') return route.fulfill({ body:servedCore,
                 contentType:'application/javascript', headers:{'access-control-allow-origin':'*'} });
-            if (url.pathname === '/public') return route.fulfill({ body:publicBody(url.searchParams.get('url')) });
+            if (url.pathname === '/public') {
+                const target = url.searchParams.get('url');
+                let body = publicBody(target);
+                if (expensiveCards && target.includes('fetchPlayerInformationMinimal')) {
+                    const data = JSON.parse(body);
+                    Object.assign(data.data[0], {pc_LCPrice:969000,pc_MaxPrice:2000000});
+                    body = JSON.stringify(data);
+                }
+                return route.fulfill({body});
+            }
             return route.abort();
         });
         await page.clock.install(); await page.goto(eaURL); await bootScripts(page);
@@ -152,6 +197,20 @@ module.exports = async function checkPurchaseListing(browser, installer, core, b
             await page.locator('#fodder-gg-gallery-selected .fdk-gl-buy').waitFor();
         }
         if (modern) {
+            expensiveCards = true;
+            await page.evaluate(() => { window.coins = 900000; });
+            await page.locator('#fgnew-latest-tab').click();
+            const latest = page.locator('#fgnew-picker-overlay');
+            for (let i=0;i<4;i++) await latest.locator('.fgnew-card:not(:disabled)').nth(i).click();
+            assert.match(await latest.locator('.fgnew-count').innerText(), /已选 4 种.*3,876,000/);
+            assert.equal(await latest.locator('.fgnew-bridge-status').isVisible(),false);
+            await latest.locator('.fgnew-purchase').click();
+            assert.equal(await page.locator('#fgnew-buy-overlay .fgnew-buy-row').count(),4);
+            assert.equal(await page.getByRole('button',{name:'开始购买',exact:true}).isEnabled(),true);
+            assert.deepEqual(await page.evaluate(() => trace),[]);
+            console.log('PASS four over-budget latest cards can open settings without consent, bids or purchases');
+            expensiveCards = false;
+            await page.goto(eaURL); await bootScripts(page);
             await require('./fodder-packs-browser.cjs')(page, installer, true);
             await page.goto(eaURL); await bootScripts(page);
             const boundary = await page.evaluate(async () => {
@@ -218,7 +277,9 @@ module.exports = async function checkPurchaseListing(browser, installer, core, b
         assert.deepEqual(await page.evaluate(() => trace), ['risk','buy:'+version,'quote:'+version,[37,version,1000,1100,10800],
             'buy:'+version,'quote:'+version,[38,version,700,750,10800]]);
         if (modern) {
-            for (const scenario of ['balance','coins','failed','throttled']) {
+            const scenarios = ['balance','coins','failed','throttled'];
+            if (observed) scenarios.push('refused','uncertain','captcha','session','pile','locked');
+            for (const scenario of scenarios) {
                 await page.goto(eaURL); await bootScripts(page);
                 await page.evaluate(scenario => {
                     window.expensive = scenario === 'balance';
@@ -242,7 +303,8 @@ module.exports = async function checkPurchaseListing(browser, installer, core, b
                     await page.clock.fastForward(300000);
                     assert.deepEqual(await page.evaluate(()=>trace),result.trace);
                 } else {
-                    assert.ok(result.stopped);
+                    if (observed) assert.equal(result.stopped,scenario==='failed'?'other':scenario);
+                    else assert.ok(result.stopped);
                     assert.deepEqual(result.trace,['risk','rejected:101']);
                 }
             }
@@ -261,6 +323,19 @@ module.exports = async function checkPurchaseListing(browser, installer, core, b
         await page.locator('#fodder-gg-gallery-selected #fg5m-list-unavailable').waitFor();
         assert.equal(await check.count(), 0);
         assert.deepEqual(await page.evaluate(() => trace), []);
+        if (modern) {
+            servedCore = offline.replace('carried:n.length', 'carried:0');
+            await page.goto(eaURL); await bootScripts(page,{expectBuyFailure:true});
+            await page.waitForFunction(() => typeof window.installPackHook === 'function');
+            assert.equal(await page.evaluate(() => __fodderGalleryRetry5m.status().ready), false);
+            assert.equal(await page.evaluate(() => !!window.__fgPackBatch), false);
+            await page.locator('#fgnew-latest-tab').click();
+            await page.locator('.fgnew-card:not(:disabled)').first().click();
+            assert.match(await page.locator('.fgnew-bridge-status').innerText(), /不兼容.*更新增强版.*未下单/);
+            assert.equal(await page.locator('.fgnew-purchase').isDisabled(),true);
+            assert.deepEqual(await page.evaluate(() => trace), []);
+            console.log('PASS an incompatible purchase engine keeps batch opening disabled');
+        }
         console.log('PASS hosted Increase Score purchase settings, opt-in with retry, risk cancellation, continued purchases after an empty quote, and fresh three-hour listings for repeated copies');
     } catch (error) {
         console.error(diagnostics.join('\n')); throw error;
