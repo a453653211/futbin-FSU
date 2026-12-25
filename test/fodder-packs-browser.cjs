@@ -43,14 +43,34 @@ async function checkPacks(page, installer, hosted = false) {
                     rating:[92,84,82,83,80,85,80,81,73,82][i], getStaticData:()=>({name:'Player '+i}),
                     isTradeableDuplicate:()=>i === 9, isStorable:()=>i === 8
                 }));
-                if (!hosted) { this.__fodderOpened = true; view.setPacks(remaining); }
+                if (!hosted) {
+                    this.__fodderOpened = true;
+                    const render = () => view.setPacks(remaining);
+                    if (!__fgPackBatch.deferRedraw(this,view,render)) render();
+                }
                 return observe({success:true,response:{items:[...items]}});
             }
             purchase() { throw Error('cannot buy packs'); }
         }
         window.UTStoreView = class UTStoreView {
+            constructor() {
+                this.checkPackShineStates = () => {
+                    packPaint.shinePasses++;
+                    for (const tile of this.storePacks) {
+                        const shine = tile.getPackShine();
+                        if (shine.pixiApplication) continue;
+                        shine.pixiApplication = {
+                            ticker:{started:true}, view:tile.getRootElement(),
+                            stop(){ this.ticker.started=false; packPaint.stops++; },
+                            start(){ this.ticker.started=true; packPaint.starts++; }
+                        };
+                    }
+                };
+            }
             getRootElement() { return root; }
             setPacks(packs) {
+                packPaint.lists++;
+                for (const tile of this.storePacks || []) tile.getPackShine().pixiApplication = null;
                 root.replaceChildren();
                 const groups = new Set();
                 this.storePacks = [];
@@ -63,9 +83,11 @@ async function checkPacks(page, installer, hosted = false) {
                     el.dataset.key = key;
                     el.innerHTML = '<h2>组合包 ' + pack.id + '</h2><div class="ut-pack-graphic-view"></div><div class="ut-store-pack-details-view--footer"><button>打开</button>' +
                         (hosted ? '' : '<button class="fodder-gg-quick-open">快速开包</button>') + '</div>';
-                    this.storePacks.push({getRootElement:()=>el,getArticleId:()=>pack.id});
+                    const shine = {};
+                    this.storePacks.push({getRootElement:()=>el,getArticleId:()=>pack.id,getPackShine:()=>shine});
                     root.append(el);
                 }
+                this.checkPackShineStates();
                 if (!hosted) __fgPackBatch.mount(this,packs,{
                     tile:(_,id,t) => root.querySelector('[data-key="'+id+':'+t+'"]'),
                     hidden:()=>false,busy:()=>false,current:()=>remaining,ea:window,controller:()=>controller
@@ -73,6 +95,8 @@ async function checkPacks(page, installer, hosted = false) {
             }
         };
         const view = new UTStoreView();
+        const checkShines = view.checkPackShineStates;
+        window.packEffectsRestored = () => view.checkPackShineStates === checkShines;
         const controller = {
             viewmodel:{getPacks:()=>remaining}, getView:()=>view,
             getStorePacks(refresh) {
@@ -106,8 +130,13 @@ async function checkPacks(page, installer, hosted = false) {
             if (change === 'add') remaining.push(new Pack(84));
             view.setPacks(remaining);
         };
+        window.replacePendingPack = () => {
+            const index = remaining.findIndex(p=>p.id===7582 && p.tradable);
+            remaining[index] = new Pack(7582,true);
+        };
         window.resetPacks = (kind='normal') => {
             window.packTrace=[]; window.packQuotes=[]; window.packPhotos=[]; opened=0; serial=100; mode=kind;
+            window.packPaint={lists:0,shinePasses:0,starts:0,stops:0};
             services.User.getUser().getSelectedPersona().id=12;
             items=mode==='pending' ? [{id:88}] : [];
             remaining = [new Pack(7582),new Pack(84),new Pack(7582),new Pack(7582,true),new Pack(7582),
@@ -156,6 +185,7 @@ async function checkPacks(page, installer, hosted = false) {
     const advance = async () => {
         for (let i=0; i<38 && await page.evaluate(()=>__fgPackBatch.running); i++) await page.clock.fastForward(5100);
         assert.equal(await page.evaluate(()=>__fgPackBatch.running),false);
+        assert.equal(await page.evaluate(()=>packEffectsRestored()),true, 'restore the original view after success, stop or failure');
     };
     const panel = page.locator('.fg-pack-progress');
     const report = panel.locator('.fg-pack-report');
@@ -182,6 +212,7 @@ async function checkPacks(page, installer, hosted = false) {
     await advance();
     const round = ['open:7582:false','read','storage','transfer','move:7:8:false','move:10:1:true','move:5:1:false','read'];
     assert.deepEqual(await trace(), ['read',...round,...round,...round], await panel.innerText());
+    assert.deepEqual(await page.evaluate(()=>packPaint), {lists:2,shinePasses:1,stops:5,starts:0}, 'one initial paint and one final redraw without new effects');
     await checkReport('1 类 · 3 包',27,[24,3,3],[9,6,3]);
     assert.deepEqual(await report.locator('.fg-pack-player').allTextContents(),['Player 8','Player 8','Player 8','Player 9','Player 9']);
     assert.equal(await report.locator('.fg-pack-value').first().innerText(),'15,000');
@@ -222,6 +253,7 @@ async function checkPacks(page, installer, hosted = false) {
     console.log('PASS scope to active Store view, stale manual pack list refreshed once, changed counts, contents, tradability and reload failure stop before opening');
     await page.evaluate(()=>manualThenBatch());
     assert.equal(await all.innerText(),'全部开完 ×6');
+    assert.equal(await page.evaluate(()=>packPaint.lists),4, 'manual opening still redraws the list immediately');
     assert.deepEqual(await trace(),['open:7582:false']);
     await all.click();
     await page.waitForFunction(()=>packTrace.length>1 || !__fgPackBatch.running);
@@ -229,6 +261,7 @@ async function checkPacks(page, installer, hosted = false) {
     assert.deepEqual(await trace(),['open:7582:false','reload','read',
         ...Array.from({length:6},()=>['open:7582:false','read','move:7:5:false','read']).flat()],await panel.innerText());
     await checkReport('1 类 · 6 包',30,[30,0,0],[18,12,6,6,6,6,6,6,6,6]);
+    assert.equal(await page.evaluate(()=>packPaint.lists),6, 'one inventory sync and one final redraw for all six');
     await close();
     console.log('PASS manual 1 of 7, rebuilt Store inventory, one refresh, exactly 6 remaining packs and no prior items in summary');
     for (const [mode,reason] of [['pending','原有未分配'],['foreign','不一致'],['full','空间不足'],['partial','未确认全部'],['limited','429'],['timeout','超时'],['user','已停止'],['account','账号或平台']]) {
@@ -240,6 +273,8 @@ async function checkPacks(page, installer, hosted = false) {
         assert.equal(calls.filter(c=>c.startsWith('open')).length, ['pending','user','account'].includes(mode)?0:1,mode);
         assert.equal(calls.filter(c=>c.startsWith('move')).length, mode==='partial'?1:0, mode);
         assert.ok((await panel.innerText()).includes(reason),mode);
+        if (mode==='pending') assert.equal(await page.evaluate(()=>packPaint.starts),5,'no opening means the original tickers resume');
+        if (mode==='full') assert.equal(await page.evaluate(()=>packPaint.lists),2,'a confirmed open redraws once even on routing failure');
         await close();
     }
     const bar = page.locator('#test-store .fg-pack-bar');
@@ -277,27 +312,39 @@ async function checkPacks(page, installer, hosted = false) {
     assert.match(await panel.innerText(),/2 类 · 共 4 包/);
     for(let i=0;i<24;i++) await page.clock.fastForward(5100);
     assert.match(await panel.innerText(),/第 2\/2 类 · 组合包 84/);
+    assert.equal(await page.evaluate(()=>packPaint.lists),1, 'the three completed packs have not rebuilt the initial Store');
     await advance();
     const singleRound = ['open:84:false',...round.slice(1)];
     assert.deepEqual(await trace(),['read',...round,...round,...round,...singleRound],await panel.innerText());
     await checkReport('2 类 · 4 包',36,[32,4,4],[12,8,4]);
+    assert.deepEqual(await page.evaluate(()=>packPaint), {lists:2,shinePasses:1,stops:5,starts:0});
+    assert.equal(await report.locator('canvas').count(),0);
+    assert.equal(await panel.evaluate(el=>el.getAnimations({subtree:true}).length),0);
+    assert.equal(await report.locator('img').evaluateAll(images=>images.every(img=>getComputedStyle(img).filter==='none')),true);
+    assert.equal(await choice('84:false').count(),0);
+    assert.equal(await choice('7582:false').count(),0);
     assert.equal(await choice('7582:true').isChecked(),false);
     assert.ok(await page.evaluate(()=>packTrace.every((row,i)=>!i||row[1]-packTrace[i-1][1]>=5000)));
     await close();
-    for (const [kind,reason] of [['add','列表已变化'],['replace','列表已变化'],['full','空间不足'],['stop','已停止'],['persona','账号或平台']]) {
+    for (const [kind,reason] of [['add','列表已变化'],['replace','列表已变化'],['silent','列表已变化'],['full','空间不足'],['stop','已停止'],['persona','账号或平台']]) {
         await select(kind,['84:false','7582:true']);
         if (kind==='persona') await page.evaluate(()=>{services.User.getUser().getSelectedPersona().id=29;});
         await launch();
-        if (kind==='stop') {
+        if (kind==='stop' || kind==='silent') {
             for (let i=0; i<8; i++) await page.clock.fastForward(5100);
             assert.deepEqual(await trace(),['read',...singleRound]);
-            await panel.getByText('停止').click();
+            assert.equal(await page.evaluate(()=>packPaint.lists),1);
+            if (kind==='stop') await panel.getByText('停止').click();
+            else await page.evaluate(()=>replacePendingPack());
         }
         if (kind==='add' || kind==='replace') await page.evaluate(change=>redraw(change),kind);
         await advance();
-        assert.deepEqual((await trace()).filter(t=>t.startsWith('open:')), ['full','stop'].includes(kind) ? ['open:84:false'] : []);
+        assert.deepEqual((await trace()).filter(t=>t.startsWith('open:')), ['full','stop','silent'].includes(kind) ? ['open:84:false'] : []);
         assert.ok((await panel.innerText()).includes(reason),await panel.innerText());
         if(kind==='stop') {
+            assert.equal(await page.evaluate(()=>packPaint.lists),2);
+            assert.equal(await choice('84:false').count(),0);
+            assert.equal(await choice('7582:true').count(),1);
             assert.deepEqual(await page.evaluate(()=>packQuotes),[]);
             assert.match(await report.innerText(),/已核对 9 张/);
             assert.equal(await report.locator('.fg-pack-ring').count(),0);
@@ -306,6 +353,7 @@ async function checkPacks(page, installer, hosted = false) {
     }
     await page.unroute(imagePath,mockPhoto);
     await page.evaluate(()=>{resetPacks();window.__fodderGalleryBridge=window.packPriorBridge;window.AssetLocationUtils=window.packPriorAssets;});
+    console.log('PASS one final Store redraw, no new shine passes or report animations, silent inventory change, manual refresh, stop and failure cleanup');
     console.log('PASS multi-select owned packs only, clear, redraw, hidden groups, exact list order, variants, replacement, cancellation and cross-group stops');
     console.log('PASS same-type 3×10 packs, exact duplicate routing, no listing, capacity, pending items, partial moves, failure, timeout, stop and account switch');
 }

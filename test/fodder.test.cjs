@@ -4,7 +4,7 @@ const vm = require('node:vm');
 const acorn = require('acorn');
 const { functions, read } = require('./helpers.cjs');
 const source = read(require('../release.json').fodder.file);
-const names = ['installFodderPublicBridge', 'patchFodderBuyRun', 'patchFodderLatestBridge', 'patchFodderGalleryBridge', 'patchFodderScoreCandidates', 'useFodderMatchCheck', 'galleryMarketable', 'parsePlayer', 'mergeRosters', 'checkVariantIds'];
+const names = ['installFodderPublicBridge', 'patchFodderBuyRun', 'patchFodderLatestBridge', 'patchFodderGalleryBridge', 'patchFodderScoreCandidates', 'useFodderMatchCheck', 'galleryPriceRange', 'parsePlayer', 'mergeRosters', 'checkVariantIds'];
 const code = Object.values(functions(source, ['fodderBindings',...names])).join('\n');
 function setup(window = {}) {
     const ctx = { window, URL, Set, Map, Date, console, GM_xmlhttpRequest: () => { throw new Error('No live requests permitted'); },
@@ -113,6 +113,23 @@ test('Gallery adapter binds only one verified native loader and quote path, with
     assert.throws(() => c.patchFodderGalleryBridge(core.replace('galleryPrices(ids).catch', 'Promise.resolve({}).catch'), acorn), /报价接口/);
     assert.throws(() => c.patchFodderGalleryBridge(patched, acorn), /唯一匹配/);
 });
+test('Gallery name lookup prioritizes exact names, keeps distinct identities and rejects unusable queries', () => {
+    const ctx = { norm: value => String(value || '').trim().replace(/\s+/g, ' ') };
+    vm.runInNewContext(Object.values(functions(source, ['playerNameKey', 'findGalleryPlayers'])).join('\n'), ctx);
+    const players = [
+        { id: 51, commonName: 'Jota', firstName: 'João', lastName: 'Silva', rating: 79 },
+        { id: 52, firstName: 'Thiago', lastName: 'Silva', rating: 85 },
+        { id: 53, firstName: 'Test', lastName: 'Silvano', rating: 92 },
+        { id: -1, commonName: 'Silva' }, null
+    ];
+    const ids = value => Array.from(ctx.findGalleryPlayers(players, value), p => p.id);
+    assert.deepEqual(ids('silva'), [52, 51, 53]);
+    assert.deepEqual(ids('Joao-SILVA'), [51]);
+    assert.deepEqual(ids(' Jot '), [51]);
+    assert.deepEqual(ids('missing'), []);
+    assert.throws(() => ids(' - '), /请输入/);
+    assert.throws(() => ctx.findGalleryPlayers(undefined, 'silva'), /尚未就绪/);
+});
 test('Gallery filters native single-card recommendations before pagination and keeps goal plans and existing selections', () => {
     let minimum = 10000;
     const ctx = setup({ __fodderLatestCards: { scoreMinimum: () => minimum } });
@@ -152,6 +169,31 @@ test('Gallery filters native single-card recommendations before pagination and k
     assert.deepEqual(Array.from(ctx.scoreView({ ...gallery, goal: 15 }, upgrades, true, { ids: [0, 2] }).plan), [0, 2]);
     assert.deepEqual(Array.from(ctx.scoreView({ ...gallery, goal: 15 }, upgrades).plan), []);
     assert.equal(upgrades.length, 7);
+});
+test('Gallery price filter verifies the same page limit throughout hosted 2.0 pagination', () => {
+    const ctx = setup({ __fodderLatestCards: { scoreMinimum: () => 10000 } });
+    const core = `
+        window.__fodder=Object.freeze({get gallery(){return null}});
+        const T9=1,oe=()=>{},f=x=>x,xh=n=>n,KI=(i,j)=>j;
+        function score(e,o,g){
+          let b=!!g,n=new Map(o.map(p=>[p.id,p.price])),c=null,i=null,W=new Set(e.selected);
+          let A=xh(n,c),I=new Map(o.map((ee)=>[ee.id,ee])),L=b?g.ids:[],E=L.length?L:e.goal?[]:o.map((ee)=>ee.id),q=e.ptsShown||T9;
+          let j=L.length?[]:E.slice(0,q),at=L.length?null:KI(i,j,{byUp:I,price:A,picked:W,grouped:!1});
+          return{at,limit:q,moreLabel:!L.length&&E.length>q?f("gallery.showMore"):null,onMore:()=>{e.ptsShown=q+T9,oe()}}}`;
+    const patch = text => ctx.patchFodderScoreCandidates(text, acorn);
+    assert.throws(() => patch(core.replace('q+T9', 'other+T9')), /引用不一致/);
+    assert.throws(() => patch(core.replace('>q?', '>L?')), /引用不一致|名称冲突/);
+    assert.throws(() => patch(core + core), /唯一匹配/);
+    for (const input of [core, core.replace(/\bL\b/g, 'idsForPlan').replace(/\bq\b/g, 'L')]) {
+        const c = setup(ctx.window);
+        vm.runInContext(patch(input), c);
+        const state = { selected: [] }, items = [900, 10000, 14000].map((price, id) => ({ price, id }));
+        const view = c.score(state, items);
+        assert.deepEqual(Array.from(view.at), [1]);
+        view.onMore();
+        assert.deepEqual(Array.from(c.score(state, items).at), [1, 2]);
+        assert.equal(c.score(state, items, { ids: [0] }).at, null);
+    }
 });
 test('Gallery quote adapter retains sequential await and concurrent catch support after minification', async () => {
     const c = setup(), core = read('test/fixtures/fodder-core.js');
@@ -194,15 +236,34 @@ test('Gallery bridge validates category/set identity and refreshes only explicit
     assert.equal(c.window.__mockGalleryQuotes.at(-1).platform, 'pc');
     assert.equal(a.cards[0].collected, true, 'free buying must not reset historical collection state');
 });
-test('Gallery exact quotes remain selectable without EA concept listing limits; explicit invalid limits and missing quotes stay blocked', () => {
-    const { galleryMarketable } = setup();
+test('Gallery accepts unknown concept limits independently of quotes and rejects explicit bad ranges or missing entities', () => {
+    const { galleryPriceRange } = setup();
     for (const item of [{ getPriceLimits: () => null }, {}, { getPriceLimits: () => ({}) },
         { getPriceLimits: () => { throw new Error('listing limits not loaded'); } },
         { getPriceLimits: () => ({ minimum: 150, maximum: 100000 }) }]) {
-        assert.equal(galleryMarketable(item, 33750), true);
-        for (const quote of [0, -1, null, undefined, Infinity, NaN]) assert.equal(galleryMarketable(item, quote), false);
+        assert.equal(galleryPriceRange(item).min, 200);
     }
-    assert.equal(galleryMarketable(null, 33750), false, 'a quote alone cannot substitute for the exact EA concept card');
-    for (const range of [{ minimum: 0, maximum: 0 }, { minimum: 150, maximum: 100 }, { minimum: NaN, maximum: 10000 }])
-        assert.equal(galleryMarketable({ getPriceLimits: () => range }, 33750), false);
+    assert.equal(galleryPriceRange(null), null);
+    assert.deepEqual({...galleryPriceRange({})}, {min:200, max:15000000});
+    assert.deepEqual({...galleryPriceRange({getPriceLimits:()=>({minimum:500,maximum:5200})})}, {min:500,max:5200});
+    for (const range of [{ minimum: 0, maximum: 0 }, { maximum: 0 }, { minimum: 150, maximum: 100 }, { minimum: NaN, maximum: 10000 }])
+        assert.equal(galleryPriceRange({ getPriceLimits: () => range }), null);
+});
+test('Manual limits require one verified calculation, preserve lower native limits and stop rounding above the cap', () => {
+    const ctx = setup(), core = read('test/fixtures/fodder-core.js');
+    const patch = ctx.patchFodderBuyRun(core, acorn);
+    const site = 'prices(t.price,p,limits(t.resourceId))';
+    const adapt = s => ctx.patchFodderLatestBridge(s, acorn, patch.adapter).source;
+    assert.throws(()=>adapt(patch.source.replace(site,site+','+site)), /未唯一匹配/);
+    assert.match(adapt(patch.source.replace(site,'[]')), /manualCaps:false/);
+    const calc = functions(source, ['cappedPrices']).cappedPrices;
+    assert.ok(adapt(patch.source).includes(calc));
+    const run = Function('return ('+calc+')')();
+    const p = {minPct:40, maxPct:150, tries:2, __fgCaps:{1:975}};
+    const prices = (n,p,limit) => [p.minPct,p.maxPct].map(pct=>Math.min(limit,Math.round(n*pct/5000)*50));
+    const quote = (id, limit=10000) => run(prices,{resourceId:id,price:1000},p,limit);
+    assert.deepEqual(quote(1), [975,975]);
+    assert.deepEqual(quote(1,800), [800,800]);
+    assert.deepEqual(quote(2), [400,1500]);
+    for(const n of [0,199,1000.5,15000001,Infinity]) { p.__fgCaps[1]=n; assert.throws(()=>quote(1), /无效/); }
 });

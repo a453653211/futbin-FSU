@@ -2,18 +2,26 @@
 (() => {
     window.__mockCoreLoads = (window.__mockCoreLoads || 0) + 1;
     function prefs() { return { minPct: 60, maxPct: 90, tries: 2 }; }
+    function limits(id) { return window.__mockPriceLimits?.[id] || 15000000; }
+    function prices(price, { minPct, maxPct, tries }, limit) {
+        return Array.from({length:tries}, (_, i) => {
+            const pct = minPct + (maxPct-minPct)*i/Math.max(1,tries-1);
+            return Math.min(limit, Math.max(200, Math.round(price*pct/100/50)*50));
+        });
+    }
     function risk() { window.__riskCalls = (window.__riskCalls || 0) + 1; return Promise.resolve(window.__consent !== false); /* buy.riskTitle buy.riskGo */ }
     function nativeRun(targets, options = {}) {
         const p = prefs();
         const run = { running: true, stopping: false, results: new Map(), missed: new Map(), spent: 0,
             bought: 0, notFound: 0, stranded: 0, log: [], stopped: null, order: targets.map((_, i) => i), buying: null,
             stop() { run.stopping = true; run.stopped = 'user'; } };
-        const entry = { targets: targets.map(t => ({ ...t })), options: { ...options }, prefs: { ...p } };
+        const entry = { targets: targets.map(t => ({ ...t })), options: { ...options }, prefs: { ...p }, caps:[] };
         (window.__mockRuns ||= []).push(entry);
         run.done = Promise.resolve().then(() => {
             if (run.stopping) return;
             for (let i = 0; i < targets.length; i++) {
                 const t = targets[i], mode = window.__mockOutcome || 'ok';
+                entry.caps.push(prices(t.price,p,limits(t.resourceId)));
                 run.results.set(i, mode);
                 if (mode === 'ok') { run.bought++; run.spent += 700; options.onBought?.(t, { definitionId: t.resourceId }, 700); }
             }
@@ -26,7 +34,7 @@
     }
     async function galleryPrices(ids, platform = 'pc') {
         (window.__mockGalleryQuotes ||= []).push({ ids: [...ids], platform });
-        return Object.fromEntries(ids.map(id => [id, id === 9104 ? 0 : 1000]));
+        return Object.fromEntries(ids.map(id => [id, window.__mockQuotes?.[id] ?? (id === 9104 ? 0 : 1000)]));
     }
     async function galleryLoad(cat, set) {
         const route = '/api/gallery/' + cat + '/' + set.slug;

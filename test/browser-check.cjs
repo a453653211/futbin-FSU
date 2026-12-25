@@ -178,6 +178,8 @@ async function checkSharedBuying(page) {
     await card(8600).locator('..').getByRole('spinbutton').fill('2');
     await card(8600).locator('..').getByRole('spinbutton').press('Tab');
     await tab('自由选购');
+    await picker.getByLabel('分类', { exact: true }).selectOption('clubs');
+    await picker.getByLabel('球队 / 套装').selectOption('team-a');
     await card(9101).click();
     await card(8601).click();
     assert.equal(await card(8600).getAttribute('aria-pressed'), 'true');
@@ -190,7 +192,7 @@ async function checkSharedBuying(page) {
     await picker.locator('.fgnew-select-visible').click();
     await card(8602).click();
     assert.match(await summary.innerText(), /3 种.*4 张.*13,000/, 'select all preserves the original source price');
-    for (const [mode, refresh] of [['自由选购', '刷新球队 / 价格'], ['献祭卡', '刷新榜单 / 价格']]) {
+    for (const [mode, refresh] of [['自由选购', '刷新名单 / 价格'], ['献祭卡', '刷新榜单 / 价格']]) {
         await tab(mode);
         await page.waitForFunction(() => !document.querySelector('.fgnew-purchase').disabled);
         await page.clock.fastForward(300001);
@@ -268,9 +270,10 @@ async function checkLatestGalleryList(page) {
     }
     await tab('自由选购');
     await picker.getByLabel('分类', { exact: true }).selectOption('ligue1');
+    await picker.getByLabel('球队 / 套装').selectOption('psg');
     await picker.getByRole('button', { name: /Nuno Mendes · 收藏馆准确版本/ }).click();
     const buy = page.locator('#fgnew-buy-overlay');
-    for (const [source, refresh] of [['自由选购', '刷新球队 / 价格'], ['最新卡', '刷新批次 / 价格']]) {
+    for (const [source, refresh] of [['自由选购', '刷新名单 / 价格'], ['最新卡', '刷新批次 / 价格']]) {
         if (source === '最新卡') await tab(source);
         await picker.getByRole('button', { name: refresh, exact: true }).click();
         await picker.locator('.fgnew-purchase').click();

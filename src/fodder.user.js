@@ -2,7 +2,7 @@
 // @name         Fodder — SBC tools for FC 26
 // @namespace    https://fodder.gg
 // @version      0.5.4
-// @description  图鉴循环购买、余额不足跳过、可选成交后挂牌，支持勾选多类组合包连开和重复卡分配。非官方本地增强版。
+// @description  图鉴按球员姓名或球队选卡、循环购买、余额不足跳过、可选成交后挂牌，支持多类组合包连开和重复卡分配。非官方本地增强版。
 // @match        https://www.ea.com/*
 // @run-at       document-idle
 // @noframes
@@ -109,7 +109,7 @@ function installFodderPublicBridge(w, channel) {
 function createFodderModalRetry(w) {
   'use strict';
   const d = w.document;
-  const INTERVAL = 300000;
+  const DEFAULT_SECONDS = 300;
   const VERSION = '0.5.4';
   let ready = false, failure = '', listingFailure = '', selectedModal = null, panel = null, enabled = false;
   let arm = null, active = null, ticker = null, observer = null, queued = false;
@@ -168,6 +168,13 @@ function createFodderModalRetry(w) {
     return null;
   }
   function detach() { if (panel) panel.remove(); panel = null; }
+  function retryDelay(modal) {
+    const field = modal.querySelector('#fg5m-interval');
+    if (!field) return DEFAULT_SECONDS * 1000;
+    const raw = field.value.trim(), seconds = Number(raw);
+    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(seconds) || seconds < 5 || seconds > 86400) return null;
+    return seconds * 1000;
+  }
   function mount(hit) {
     if (selectedModal !== hit.modal) {
       if (active) stop('已切换购买窗口，循环停止');
@@ -179,12 +186,18 @@ function createFodderModalRetry(w) {
       panel.style.cssText = 'position:relative;box-sizing:border-box;flex:none;max-width:100%;margin:18px 0 0;padding:14px 0 0;border-top:1px solid rgba(255,255,255,.12);color:#e9edf4;font:13px/1.6 inherit;';
       panel.innerHTML = '<label style="display:flex;align-items:flex-start;gap:9px;cursor:pointer;font-weight:600;line-height:1.6">' +
         '<input id="fg5m-buy-checkbox" type="checkbox" style="appearance:auto!important;-webkit-appearance:checkbox!important;display:inline-block!important;position:static!important;opacity:1!important;width:17px!important;height:17px!important;min-width:17px;margin:3px 0 0!important;accent-color:#10b98a;cursor:pointer">' +
-        '<span>自动循环购买（每轮间隔5分钟）</span></label>' +
+        '<span>自动循环购买</span></label>' +
+        '<label style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:8px 0 2px 26px;font-size:12px">每轮间隔' +
+        '<input id="fg5m-interval" type="text" inputmode="numeric" autocomplete="off" aria-label="每轮间隔（秒）" value="' + DEFAULT_SECONDS + '" ' +
+        'style="position:static;display:block;width:74px;height:30px;padding:0 7px;box-sizing:border-box;background:#111924;border:1px solid #697c93;border-radius:6px;color:#f5f7fc;text-align:right;font-size:14px">' +
+        '秒<span id="fg5m-interval-note"></span></label>' +
         '<div style="margin:5px 0 0 26px;color:#aeb7c6;font-size:12px">只重试未买到的球员。余额不足的卡本次跳过，不再重试。</div>' +
         '<div id="fg5m-buy-status" style="margin:5px 0 0 26px;font-size:12px;white-space:normal;overflow-wrap:anywhere"></div>' +
         '<div id="fg5m-list-unavailable" hidden>买入后自动挂出暂不可用（在线核心接口已变化）。</div>' +
         '<button id="fg5m-buy-stop" type="button" style="display:none;margin:9px 0 0 26px;padding:5px 12px;min-height:0;width:auto;border:1px solid #677383;border-radius:6px;background:transparent;color:inherit;font-size:12px;line-height:1.5;cursor:pointer">停止循环</button>';
-      panel.querySelector('input').addEventListener('change', e => {
+      const seconds = panel.querySelector('#fg5m-interval');
+      seconds.addEventListener('input', () => { if (!active) { arm = null; draw(); } });
+      panel.querySelector('#fg5m-buy-checkbox').addEventListener('change', e => {
         enabled = ready && e.target.checked;
         if (!enabled) { arm = null; stop('已取消勾选，循环停止'); }
         message = enabled ? '已启用；点击下方“开始购买”。' : '未勾选时仍只购买一轮。';
@@ -214,8 +227,17 @@ function createFodderModalRetry(w) {
   }
   function draw() {
     if (!panel || !panel.isConnected) return;
-    const check = panel.querySelector('input');
+    const check = panel.querySelector('#fg5m-buy-checkbox');
     check.disabled = !ready; check.checked = enabled;
+    const seconds = panel.querySelector('#fg5m-interval'), hint = panel.querySelector('#fg5m-interval-note');
+    const multi = selectedModal.dataset.fgMulti === 'true';
+    const locked = !!active || selectedModal.dataset.fgLocked === 'true';
+    seconds.disabled = !ready || locked || (!enabled && !multi);
+    const delay = retryDelay(selectedModal);
+    seconds.setAttribute('aria-invalid', String(!seconds.disabled && !delay));
+    hint.style.color = !delay ? '#ff998c' : '#aeb7c6';
+    setText(hint, !delay ? '请填 5–86400 的整数' : delay === DEFAULT_SECONDS * 1000 ? '默认 5 分钟' :
+      delay % 60000 === 0 ? delay / 60000 + ' 分钟' : '最短 5 秒');
     const listingNotice = panel.querySelector('#fg5m-list-unavailable');
     listingNotice.hidden = !listingFailure || selectedModal?.dataset.fgLatestBuy === 'true';
     if (!listingNotice.hidden) listingNotice.title = listingFailure;
@@ -261,7 +283,12 @@ function createFodderModalRetry(w) {
         // Do not overlap a second manually-started run with a waiting/active loop.
         e.preventDefault(); e.stopImmediatePropagation(); draw(); return;
       }
-      arm = { modal: hit.modal, at: Date.now() };
+      const delay = retryDelay(hit.modal);
+      if (!delay) {
+        arm = null; e.preventDefault(); e.stopImmediatePropagation();
+        hit.modal.querySelector('#fg5m-interval')?.focus(); draw(); return;
+      }
+      arm = { modal: hit.modal, at: Date.now(), delay };
     }
   }
   function emit(s) {
@@ -270,6 +297,8 @@ function createFodderModalRetry(w) {
     draw();
   }
   function sync(s) {
+    s.facade.__fgNextAt = s.due;
+    s.facade.__fgRound = s.round;
     const r = s.native;
     if (r) {
       s.facade.buying = r.buying ? Object.assign({}, r.buying, { i: s.index.get(Number(r.buying.id)) ?? r.buying.i }) : null;
@@ -310,11 +339,12 @@ function createFodderModalRetry(w) {
     if (s.cancelled) return false;
     if (!enabled) { stop('已取消勾选，循环停止'); return false; }
     if (!visible(s.modal)) { stop('购买窗口已关闭，循环停止'); return false; }
+    if (s.options.__fgLatestBuy && !s.options.__fgScopeActive?.()) { stop('账号或平台已改变，循环停止'); return false; }
     if (sig(s.getPrefs()) !== s.preferences) { stop('购买价格或尝试次数已改变，请重新开始'); return false; }
     return true;
   }
   function wait(s) {
-    s.phase = 'waiting'; s.due = Date.now() + INTERVAL; emit(s);
+    s.phase = 'waiting'; s.due = Date.now() + s.delay; emit(s);
     return new Promise(resolve => {
       s.resolveWait = resolve;
       const later = () => {
@@ -323,7 +353,7 @@ function createFodderModalRetry(w) {
         if (remaining > 0) { s.timer = w.setTimeout(later, remaining); return; }
         wake(s); // No catch-up burst if a background tab was suspended.
       };
-      s.timer = w.setTimeout(later, INTERVAL);
+      s.timer = w.setTimeout(later, s.delay);
     });
   }
   async function loop(s) {
@@ -372,7 +402,7 @@ function createFodderModalRetry(w) {
       s.native = null; s.facade.buying = null;
       if (!pending(s).length) { s.reason = summary(); break; }
       if (!validate(s)) break;
-      log(`第${s.round}轮结束，剩余${pending(s).length}人，5分钟后重试`);
+      log(`第${s.round}轮结束，剩余${pending(s).length}人，${s.delay / 1000}秒后重试`);
       await wait(s);
     }
   }
@@ -401,7 +431,7 @@ function createFodderModalRetry(w) {
       log: pastLog, stop: () => stop('已手动停止循环'), done: null };
     const s = active = { factory, thisArg, targets, ids, index: new Map(targets.map((t, i) => [t.resourceId, carried + i])),
       options: args[1] || {}, extraArgs: args.slice(2), getPrefs, preferences, facade,
-      modal: permission.modal, bought: new Set(), unaffordable: new Set(), pastSpent, pastLog, native: null,
+      modal: permission.modal, delay:permission.delay, bought: new Set(), unaffordable: new Set(), pastSpent, pastLog, native: null,
       round: 0, phase: 'buying', roundTargets: [], cancelled: false, reason: '', timer: null, resolveWait: null, due: 0 };
     // Defer until the caller assigns the returned run object to its native view state.
     facade.done = Promise.resolve().then(async () => {
@@ -442,7 +472,7 @@ function createFodderModalRetry(w) {
   }
   w.addEventListener('pagehide', () => { stop('页面关闭或刷新，循环停止'); if (ticker) w.clearInterval(ticker); if (observer) observer.disconnect(); });
   init();
-  return Object.freeze({ createRun, stop,
+  return Object.freeze({ createRun, stop, retryDelay,
     ready: () => { ready = true; failure = ''; message = '勾选后，点击下方“开始购买”。'; queueScan(); },
     listingUnavailable: error => { listingFailure = error.message; queueScan(); },
     unavailable: e => { ready = false; failure = String(e && e.message || e || '核心接口不匹配'); queueScan(); },
@@ -509,6 +539,7 @@ function patchFodderBuyRun(source, parser) {
   if (source.includes(nativeName)) throw new Error('检测到重复循环补丁');
   let native = source.slice(node.start, node.id.start) + nativeName + source.slice(node.id.end, node.end);
   const modern = native.includes('.previousLog');
+  let priceCall;
   const edits = [];
   if (modern) {
     // 2.0 initializes the result map in a separate helper and passes a fourth onBought argument.
@@ -557,6 +588,7 @@ function patchFodderBuyRun(source, parser) {
     const {match,bind} = fodderBindings(buyer, '图鉴购买', ['e','t']);
     match('let @check=()=>t.isStopped?.()?"stopped":@cancel()?"cancelled":null,@prefs=t.prefs||@settings(),@report=typeof t.report==="function"?t.report:()=>{}');
     const caps = match('let @caps=@prices(@target.price,@prefs,@limits(@target.resourceId)),@balance=@coins();if(@balance!=null&&@caps[0]>@balance){@stop="coins";break}');
+    priceCall = bind('@prices(@target.price,@prefs,@limits(@target.resourceId))');
     unique(/return [\w$]+\("COINS"\)/g, bodyOf(bind('@coins')));
     const loop = match('let @ok=!1,@last=@caps[0],@max=0,@empty=!0,@why="none"' + (observed ? ',@retried=!1' : '') +
       ';for(let @i=0;@i<@caps.length;@i++){let @cap=@caps[@i];if(@stop=@check(),@stop)break;');
@@ -614,7 +646,7 @@ function patchFodderBuyRun(source, parser) {
   for (const change of edits.sort((a,b) => b.start-a.start))
     patched = patched.slice(0,change.start) + change.text + patched.slice(change.end);
   parser.parse(patched, { ecmaVersion: 'latest', sourceType: 'script' });
-  return { source: patched, adapter: { factory: name, preferences: getter.callee.name, modern } };
+  return { source: patched, adapter: { factory: name, preferences: getter.callee.name, modern, priceCall } };
 }
 
 /* Export only the existing buyer, its settings and its original risk acknowledgement.
@@ -654,13 +686,32 @@ function patchFodderLatestBridge(source, parser, adapter) {
   });
   if (risks.length !== 1) throw new Error('未能确认原版购买风险确认接口；不会绕过确认');
   const risk = risks[0].node.id.name;
+  // Modern cores delegate to the verified buyer above. Older inline buyers may
+  // expose the same price call inside the run factory. Never patch a preview.
+  const scope = adapter.modern ? source : source.slice(node.start, node.end);
+  const sites = [...scope.matchAll(/([\w$]+)\(([\w$]+)\.price,([\w$]+),([\w$]+)\(\2\.resourceId\)\)/g)]
+    .filter(hit => !adapter.modern || hit[0] === adapter.priceCall);
+  if (sites.length > 1 || (adapter.modern && sites.length !== 1)) throw new Error('购买限价接口未唯一匹配');
+  function cappedPrices(prices, target, prefs, limit) {
+    const cap = prefs.__fgCaps?.[target.resourceId];
+    if (cap == null) return prices(target.price, prefs, limit);
+    if (!Number.isSafeInteger(cap) || cap < 200 || cap > 15000000) throw new Error('单张最高买价无效');
+    // The native calculator rounds to price tiers. It must never round above
+    // the user's ceiling, or raise it on a later attempt.
+    const caps = prices(cap, { ...prefs, minPct:100, maxPct:100 }, limit);
+    if (!Array.isArray(caps) || caps.length !== prefs.tries || caps.some(n => !Number.isSafeInteger(n) || n <= 0))
+      throw new Error('无法确认购买上限');
+    return caps.map(n => Math.min(n, cap));
+  }
   const bridge = `\nwindow.__fodderLatestBridge=Object.freeze({
+    manualCaps:${sites.length === 1},
     preferences:()=>${adapter.preferences}(),
     risk:()=>${risk}(),
     run:(targets,options)=>{
       const p=options&&options.__fgLatestPrefs;
       if(!options||options.__fgLatestBuy!==true||!p||![p.minPct,p.maxPct,p.tries].every(Number.isFinite)||p.minPct<0||p.maxPct>200||p.minPct>p.maxPct||!Number.isInteger(p.tries)||p.tries<1||p.tries>5)throw new Error("新卡购买价格参数无法确认");
       if(!Array.isArray(targets)||!targets.length||targets.length>100||targets.some(t=>!Number.isSafeInteger(t.resourceId)||t.resourceId<=0||!Number.isFinite(t.price)||t.price<=0)||new Set(targets.map(t=>t.resourceId)).size!==targets.length)throw new Error("新卡购买名单无效或重复");
+      if(p.__fgCaps&&(!${sites.length === 1}||targets.some(t=>p.__fgCaps[t.resourceId]!=null&&t.price!==p.__fgCaps[t.resourceId])))throw new Error("购买限价无法确认");
       return ${adapter.factory}(targets,options);
     }
   });\n`;
@@ -668,6 +719,12 @@ function patchFodderLatestBridge(source, parser, adapter) {
   // not a write to the global Fodder price settings, and are never raised between retry rounds.
   const preferenceExpression = `(${options}&&${options}.__fgLatestBuy===true&&${options}.__fgLatestPrefs?${options}.__fgLatestPrefs:${source.slice(init.start, init.end)})`;
   const changes = [{ start: init.start, end: init.end, text: preferenceExpression }, { start: node.end, end: node.end, text: bridge }];
+  if (sites.length) {
+    const [call, prices, target, prefs, limits] = sites[0];
+    const start = sites[0].index + (adapter.modern ? 0 : node.start);
+    changes.push({start, end:start + call.length,
+      text:`(${cappedPrices})(${prices},${target},${prefs},${limits}(${target}.resourceId))`});
+  }
   let output = source;
   for (const edit of changes.sort((a,b)=>b.start-a.start)) output = output.slice(0,edit.start)+edit.text+output.slice(edit.end);
   parser.parse(output, { ecmaVersion:'latest', sourceType:'script' });
@@ -751,10 +808,10 @@ function patchFodderGalleryBridge(source, parser) {
 /* Filter the native single-card list before pagination. Goal plans keep their original IDs. */
 function patchFodderScoreCandidates(source, parser) {
   if (source.includes('window.__fodder=Object.freeze({get gallery()')) {
-    const {match,bind} = fodderBindings(source,'提升分数原生候选',['e','o','n','c','L']);
-    const start = match('@price=@prices(n,c),@byUp=new Map(o.map((@row)=>[@row.id,@row])),@ids=b?g.ids:[],@list=@ids.length?@ids:e.goal?[]:o.map((@row)=>@row.id),L=e.ptsShown||@page');
+    const {match,bind} = fodderBindings(source,'提升分数原生候选',['e','o','n','c']);
+    const start = match('@price=@prices(n,c),@byUp=new Map(o.map((@row)=>[@row.id,@row])),@ids=b?g.ids:[],@list=@ids.length?@ids:e.goal?[]:o.map((@row)=>@row.id),@limit=e.ptsShown||@page');
     const middle = match('@rows=@ids.length?null:@build(i,@visible,{byUp:@byUp,price:@price,picked:@picked,grouped:!1})');
-    const end = match('limit:L,moreLabel:!@ids.length&&@list.length>L?@label("gallery.showMore"):null,onMore:()=>{e.ptsShown=L+@page,@refresh()}}}');
+    const end = match('limit:@limit,moreLabel:!@ids.length&&@list.length>@limit?@label("gallery.showMore"):null,onMore:()=>{e.ptsShown=@limit+@page,@refresh()}}}');
     if (start.index >= middle.index || middle.index >= end.index || source.includes('window.__fodderScoreCandidates='))
       throw new Error('提升分数原生候选接口未唯一匹配');
     const filter = bind('o.filter(@row=>e.selected.includes(@row.id)||(Number.isSafeInteger(@price.get(@row.id))&&@price.get(@row.id)>=window.__fodderLatestCards.scoreMinimum())).map(@row=>@row.id)');
@@ -1254,7 +1311,7 @@ function patchFodderGalleryTab(source, parser) {
 // from setPacks, never infer a purchase target from the translated title or quantity badge.
 function patchFodderPackStack(source, parser) {
   if (source.includes('__fgPackBatch.mount(')) throw new Error('批量开包接口重复接入');
-  const {match,bind} = fodderBindings(source,'批量开包',['e','n','o','r','a','s','i','__fgP']);
+  const {match,bind} = fodderBindings(source,'批量开包',['e','t','n','o','r','a','s','i','__fgP','__fgV']);
   const anchors = [
     'function @key(e){return e.id+"_"+(e.tradable?"T":"U")}',
     'var @current=(e=@store())=>e&&e.getPacks("mypacks")||[];',
@@ -1269,7 +1326,7 @@ function patchFodderPackStack(source, parser) {
   if (anchors.some((hit,i) => i && hit.index <= anchors[i-1].index))
     throw new Error('批量开包接口顺序已改变');
   match('if(!e||@hidden().has(@key(e))||typeof e.open!=="function")');
-  match('function @open(e){try{if(!e)return;let t=Object.getPrototypeOf(e);if(!t||typeof t.open!=="function"||t.open===@prior)return;@prior=@hook("packs",t,"open",(n)=>function(){let o=this,r=!!@state.openingViaFlow');
+  const onOpen = match('function @open(e){try{if(!e)return;let t=Object.getPrototypeOf(e);if(!t||typeof t.open!=="function"||t.open===@prior)return;@prior=@hook("packs",t,"open",(n)=>function(){let o=this,r=!!@state.openingViaFlow,a=r?null:@snapshot(),s=n.apply(this,arguments);return @observe(s,()=>{if(!r)try{@remove(o)}');
   match('t.isStopped?.()?"stopped":@cancel()?"cancelled":null,@prefs=t.prefs||');
   const store = match('function @store(){let e=@find(@isStore);return e?@model(e):null}');
   match('@isStore=(e)=>{let t=@model(e);return!!t&&typeof t.getPacks==="function"}');
@@ -1277,12 +1334,18 @@ function patchFodderPackStack(source, parser) {
 
   // Returning from a manual opening can leave several Store controllers in the
   // navigation tree. The inventory lookup AND native post-open removal must agree.
-  if (source.includes('__fgStoreFor') || store.index >= anchors[0].index) throw new Error('组合包页面接口已改变');
+  // Defer only the native redraw, never the removal, notification or open result.
+  const remove = match('function @remove(e,t){try{try{e.__fodderOpened=!0}catch(r){@log.debug("caught",r)}let n=@store(),o=n&&n.myPacks;if(o&&typeof o.remove==="function"&&typeof o.values==="function")try{let r=o.values().indexOf(e);if(r>=0)o.remove(r)}catch(r){@log.debug("caught",r)}if(!t)@redraw(n);@notify(n)}');
+  const redraw = match('function @redraw(e=@store()){try{let t=@state.packView,n=@state.packSetArgs||[];if(t&&e&&typeof t.setPacks==="function")t.setPacks(e.getPacks("mypacks"),n[0],n[1],n[2])}');
+  if (source.includes('__fgStoreFor') || store.index >= anchors[0].index || remove.index >= redraw.index || redraw.index >= onOpen.index)
+    throw new Error('组合包页面接口已改变');
   const scoped = bind('function __fgStoreFor(v){return @find(c=>@isStore(c)&&c.getView?.()===v)}' +
     'function @store(){let e=window.__fgPackBatch?.running?__fgStoreFor(@state.packView):@find(@isStore);return e?@model(e):null}');
   const call = bind(';window.__fgPackBatch.mount(this,o,{tile:@tile,current:@current,hidden:__fgP=>@hidden().has(@key(__fgP)),busy:()=>@state.openingViaFlow||@cancel(),ea:@ea,controller:()=>__fgStoreFor(this)})');
   const at = anchors[7].index + anchors[7][0].length - 1;
-  const output = source.slice(0,store.index) + scoped + source.slice(store.index + store[0].length,at) + call + source.slice(at);
+  const deferred = remove[0].replace('if(!t)', () => bind('if(!t&&!window.__fgPackBatch?.deferRedraw(e,@state.packView,__fgV=>{if(@state.packView===__fgV&&@store()===n)@redraw(n)}))'));
+  const output = (source.slice(0,store.index) + scoped + source.slice(store.index + store[0].length,at) + call + source.slice(at))
+    .replace(remove[0], () => deferred);
   parser.parse(output, {ecmaVersion:'latest'});
   return output;
 }
@@ -1307,6 +1370,38 @@ function createFodderPackBatch(w) {
   }
   w.addEventListener('pagehide', stop);
 
+  function deferRedraw(pack, view, render) {
+    if (!job || job.view !== view || job.opening !== pack || pack?.__fodderOpened !== true) return false;
+    job.render = render;
+    return true;
+  }
+
+  // EA starts one Pixi application per visible pack. Pause the existing tickers
+  // and skip the automatic shine pass when setPacks rebuilds this view. Leave
+  // other Store views, player cards and all browser WebGL APIs alone.
+  function pausePackEffects(view) {
+    const checkShines = view.checkPackShineStates, quiet = () => {};
+    if (typeof checkShines !== 'function' || !Array.isArray(view.storePacks)) return;
+    try { view.checkPackShineStates = quiet; } catch { return; }
+    const paused = [];
+    for (const tile of view.storePacks) {
+      try {
+        const shine = tile.getPackShine?.(), app = shine?.pixiApplication;
+        if (!app?.ticker?.started || typeof app.stop !== 'function' || typeof app.start !== 'function') continue;
+        app.stop();
+        paused.push({shine,app});
+      } catch {}
+    }
+    return () => {
+      if (view.checkPackShineStates === quiet) view.checkPackShineStates = checkShines;
+      for (const {shine,app} of paused) {
+        try {
+          if (shine.pixiApplication === app && app.view?.isConnected && !app.ticker.started) app.start();
+        } catch {}
+      }
+    };
+  }
+
   const samePacks = (a, b) => a?.length === b.length && b.every(p => a.includes(p));
   const signature = p => JSON.stringify([p.id,p.tradable,p.packType,p.subArticleId,p.packName,p.contentType,p.itemQuantity,p.playerQuantity]);
   const cohort = (packs,id,tradable) => packs.filter(p => own(p) && p.id === id && p.tradable === tradable);
@@ -1326,13 +1421,13 @@ function createFodderPackBatch(w) {
 .fg-pack-choice input[type=checkbox]{appearance:none;position:static;display:grid;place-items:center;opacity:1;pointer-events:auto;width:20px;height:20px;cursor:pointer;margin:0;padding:0;border:2px solid #aec1cf;border-radius:5px;background:transparent}
 .fg-pack-choice input[type=checkbox]:checked{background:#7ce7b6;border-color:#7ce7b6}
 .fg-pack-choice input:checked:after{content:"";width:5px;height:10px;border:solid #113830;border-width:0 2px 2px 0;transform:translateY(-1px) rotate(45deg)}
-.fg-pack-selected{outline:2px solid #7ce7b6;outline-offset:-2px;box-shadow:inset 0 0 32px #58d5a01a}
+.fg-pack-selected{outline:2px solid #7ce7b6;outline-offset:-2px}
 .fg-pack-bar{position:fixed;z-index:1050;bottom:calc(62px + env(safe-area-inset-bottom));inset-inline:0;margin:auto;display:flex;align-items:center;justify-content:center;width:max-content;max-width:96vw;gap:12px;padding:7px 7px 7px 16px;background:#142231f7;border:1px solid #678b89;box-shadow:0 6px 22px #07132466;border-radius:14px;color:#eff7f9;font:600 15px/1.35 system-ui,sans-serif}
 .fg-pack-bar[hidden]{display:none!important}
 .fg-pack-bar button{display:block;cursor:pointer;white-space:nowrap;padding:9px 12px;border:0;border-radius:9px;font:inherit;background:#ffffff12;color:inherit}
 .fg-pack-bar .fg-pack-go{background:#7ce7b6;color:#0b2a26}
-.fg-pack-bar button:hover{filter:brightness(1.1)}
-.fg-pack-progress{box-sizing:border-box;margin:auto;background:#15202e;color:#f4f7fa;padding:22px;border:1px solid #405365;border-radius:16px;width:min(410px,92vw);max-width:96vw;max-height:92vh;max-height:92dvh;overflow-y:auto;font:15px/1.5 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;box-shadow:0 18px 80px #03071288;overscroll-behavior:contain;color-scheme:dark}
+.fg-pack-bar button:hover{outline:1px solid #82e9ba}
+.fg-pack-progress{box-sizing:border-box;margin:auto;background:#15202e;color:#f4f7fa;padding:22px;border:1px solid #405365;border-radius:16px;width:min(410px,92vw);max-width:96vw;max-height:92vh;max-height:92dvh;overflow-y:auto;font:15px/1.5 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;overscroll-behavior:contain;color-scheme:dark}
 .fg-pack-progress strong{font-size:18px}
 .fg-pack-progress p{margin:6px 0}
 .fg-pack-progress svg{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;width:18px;height:18px;flex:none}
@@ -1343,7 +1438,6 @@ function createFodderPackBatch(w) {
 .fg-pack-progress.fg-pack-complete{padding:0}
 .fg-pack-complete>strong{display:flex;align-items:center;gap:13px;position:relative;overflow:hidden;padding:16px var(--pad);color:#f0fcf8;font-size:22px;font-weight:780;letter-spacing:.02em;border-bottom:1px solid #6fdaa229;background:linear-gradient(112deg,#1d413f,#172635 73%)}
 .fg-pack-complete>strong::before{content:"";width:6px;height:21px;transform:skew(-19deg);background:#80f7c6;box-shadow:9px 0 0 #5bcba1aa; margin:0 7px 0 4px}
-.fg-pack-complete>strong::after{content:"";position:absolute;inset:0 0 0 52%;pointer-events:none;opacity:.52;background:linear-gradient(120deg,transparent 25%,#67e1b210 25% 52%,transparent 52% 55%,#67e1b21a 55% 70%,transparent 70%),url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 300 84'%3E%3Cg transform='rotate(-19 176 45)' fill='none' stroke='%2370e6b3' stroke-width='1.6' opacity='.45'%3E%3Cpath d='M51 118V-22H271V118H51ZM161-22V118M271 7H232V89H271M271 29H255V67H271M232 32Q214 48 232 64'/%3E%3Ccircle cx='161' cy='48' r='23'/%3E%3Ccircle cx='161' cy='48' r='2'/%3E%3C/g%3E%3C/svg%3E") right center/auto 100% no-repeat;mask-image:linear-gradient(90deg,transparent,#000 45%)}
 .fg-pack-subtitle{font-size:14px;color:#b7dace;font-weight:500;letter-spacing:0}
 .fg-pack-report{padding:18px 0 0}
 .fg-pack-complete>.fg-pack-report{padding:18px var(--pad) 0}
@@ -1359,14 +1453,14 @@ function createFodderPackBatch(w) {
 .fg-pack-photo{position:relative;display:grid;place-items:center;isolation:isolate;width:calc(100% + 12px);height:100px;overflow:hidden;background:radial-gradient(ellipse farthest-side at 55% 75%,#5a88a384,transparent),linear-gradient(122deg,transparent 33%,#daeaff08 33% 50%,transparent 50% 54%,#daeaff0b 54% 76%,transparent 76%)}
 .fg-pack-photo:after{content:"";position:absolute;inset:81% 0 -1px;background:linear-gradient(transparent,#1d2a3a)}
 .fg-pack-initial{font-weight:800;font-size:38px;color:#e1f3ffcc}
-.fg-pack-photo img:not([hidden]){display:block;position:absolute;bottom:0;left:5%;width:95%;height:100%;object-fit:contain;object-position:center bottom;filter:drop-shadow(0 6px 9px #0406084d)}
+.fg-pack-photo img:not([hidden]){display:block;position:absolute;bottom:0;left:5%;width:95%;height:100%;object-fit:contain;object-position:center bottom}
 .fg-pack-rating{position:absolute;top:8px;left:9px;font:750 19px/1.1 system-ui,sans-serif;color:#f1f7ff;letter-spacing:-.03em;text-shadow:0 1px 5px #07101d}
 .fg-pack-player{max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin:4px 0 2px;font-size:14px;line-height:21px;font-weight:600}
 .fg-pack-player.fg-pack-long{font-size:13px;letter-spacing:-.25px}
 .fg-pack-value{display:flex;align-items:center;gap:5px;font:700 16px/1.4 system-ui,sans-serif;color:#ffe19d}
 .fg-pack-priced .fg-pack-value:before{content:"";width:12px;height:12px;box-sizing:border-box;border-radius:50%;border:1px solid #ffe5a0;background:linear-gradient(115deg,#d89e40 34%,#ffe9a9 35% 54%,#ecb755 55%);box-shadow:inset 0 0 0 1px #956829}
-.fg-pack-priced:first-child{border-color:#e7bd67;background:linear-gradient(155deg,#624b2b,#352d26 63%);box-shadow:0 0 22px #ebb34813}
-.fg-pack-priced:first-child .fg-pack-photo{background:radial-gradient(ellipse at 55% 90%,#ffca6890,transparent 73%),repeating-conic-gradient(from 12deg at 55% 120%,#ffdb8024 0 10deg,transparent 10deg 22deg)}
+.fg-pack-priced:first-child{border-color:#e7bd67;background:linear-gradient(155deg,#624b2b,#352d26 63%)}
+.fg-pack-priced:first-child .fg-pack-photo{background:linear-gradient(#735930,#352d26)}
 .fg-pack-priced:first-child .fg-pack-photo:after{background:linear-gradient(transparent,#352d26)}
 .fg-pack-priced:first-child .fg-pack-value,.fg-pack-priced:first-child .fg-pack-rating{color:#ffdc82}
 .fg-pack-priced:first-child:after{content:"";position:absolute;right:8px;top:10px;width:17px;height:15px;background:#ffda7a;clip-path:polygon(0 16%,27% 43%,50% 0,73% 43%,100% 16%,88% 83%,12% 83%,12% 92%,88% 92%,88% 100%,12% 100%)}
@@ -1393,7 +1487,7 @@ function createFodderPackBatch(w) {
 .fg-pack-complete .fg-pack-actions{padding:14px var(--pad) 16px;margin:0;justify-content:space-between}
 .fg-pack-complete [role=status]{display:flex;align-items:center;gap:6px;font-size:13px;color:#bfcedf}
 .fg-pack-complete .fg-pack-actions .btn-standard{border-color:transparent;background:#7de7b9;color:#102921;font-weight:700}
-.fg-pack-actions .btn-standard:hover{filter:brightness(1.08)}
+.fg-pack-actions .btn-standard:hover{outline:1px solid #82e9ba}
 @media(max-width:740px){
   .fg-pack-progress.fg-pack-settled{--pad:16px}
   .fg-pack-charts>div{padding:12px}
@@ -1420,7 +1514,6 @@ function createFodderPackBatch(w) {
   .fg-pack-value{font-size:14px}
   .fg-pack-label{font-size:15px;margin-bottom:8px}
   .fg-pack-complete>strong{font-size:19px;gap:9px}
-  .fg-pack-complete>strong:after{left:68%}
   .fg-pack-complete .fg-pack-actions{position:sticky;bottom:0;background:#131d2b;z-index:2}
 }
 @media(max-width:360px){
@@ -1429,25 +1522,11 @@ function createFodderPackBatch(w) {
   .fg-pack-pie{gap:10px}
   .fg-pack-label .fg-pack-note{font-size:12px}
 }
-@media(prefers-reduced-motion:no-preference){
-  .fg-pack-meter:before{animation:fgPackMeter .45s ease-out}
-  .fg-pack-skeleton{animation:fgPackPulse .8s ease-in-out infinite alternate}
-}
-@keyframes fgPackMeter{from{transform:scaleX(0)}}
-@keyframes fgPackPulse{to{opacity:.45}}
-.fg-pack-progress::backdrop{background:#070e1aa6}
+.fg-pack-progress::backdrop{background:#0b1320}
 .fg-pack-stage{font-size:14px;color:#9eedcc;overflow-wrap:anywhere}
 .fg-pack-progress progress::-webkit-progress-bar{background:#37475c;border-radius:8px;overflow:hidden}
 .fg-pack-progress progress::-webkit-progress-value{background:#7ce7b6;border-radius:8px}
-@media(max-width:620px){.fg-pack-choice{flex-basis:30px}.fg-pack-bar{padding:6px 6px 6px 10px;gap:6px;font-size:13px}.fg-pack-bar button{padding:9px 8px}}
-@media(prefers-reduced-motion:no-preference){
-  .fg-pack-choice,.fg-pack-bar button{transition:background .16s,border-color .16s,filter .16s}
-  .fg-pack-bar,.fg-pack-progress[open]{animation:fgPackRise .18s ease-out}
-  .fg-pack-choice input:checked{animation:fgPackCheck .2s ease-out}
-  .fg-pack-progress progress::-webkit-progress-value{transition:width .3s ease}
-}
-@keyframes fgPackRise{from{opacity:0;transform:translateY(7px)}}
-@keyframes fgPackCheck{0%{transform:scale(.85)}60%{transform:scale(1.13)}}`;
+@media(max-width:620px){.fg-pack-choice{flex-basis:30px}.fg-pack-bar{padding:6px 6px 6px 10px;gap:6px;font-size:13px}.fg-pack-bar button{padding:9px 8px}}`;
     d.head.append(style);
   }
 
@@ -1485,7 +1564,7 @@ function createFodderPackBatch(w) {
     }
     function launch(list, button) {
       if (!list.length || job || !button.isConnected || button.disabled || views.get(view)?.groups !== groups) return;
-      // Snapshot exact entities before setPacks replaces every tile during an opening.
+      // Keep exact entities even if the Store refreshes while the dialog is open.
       const plan = list.map(({id,tradable,title,packs}) => ({id,tradable,title,packs:[...packs],types:packs.map(signature)}));
       for (const group of list) group.input.checked = false;
       update();
@@ -1642,7 +1721,7 @@ function createFodderPackBatch(w) {
     source(player.db);
     if (!urls.length) return;
     const img = d.createElement('img');
-    img.alt = ''; img.draggable = false; img.hidden = true;
+    img.alt = ''; img.draggable = false; img.hidden = true; img.decoding = 'async';
     img.onload = () => { fallback.remove(); img.hidden = false; };
     img.onerror = () => {
       if (urls.length && box.isConnected) img.src = urls.shift();
@@ -1737,7 +1816,7 @@ function createFodderPackBatch(w) {
       totals.textContent = '已开 ' + opened + '/' + count + ' · 俱乐部 ' + moved.club + ' · SBC 仓库 ' + moved.storage + ' · 转会列表 ' + moved.transfer;
       status.textContent = message;
     };
-    const task = job = { stopped:false, show };
+    const task = job = { stopped:false, show, view };
     button.disabled = true;
     action.onclick = () => { action.disabled = true; stop(); };
     panel.oncancel = event => { if (job === task) { event.preventDefault(); stop(); } };
@@ -1821,8 +1900,11 @@ function createFodderPackBatch(w) {
       for (let i=index; i<plan.length; i++) {
         const {id,tradable,packs,types} = plan[i], from = i === index ? offset : 0;
         const pending = packs.slice(from), tile = api.tile(view,id,tradable);
+        // Until the final redraw the mounted tiles still include consumed packs.
+        // The live model and every remaining tile must still match by identity.
+        const displayed = state.groups.get(id + ':' + tradable)?.packs.filter(p => !p.__fodderOpened);
         if (!samePacks(cohort(current,id,tradable),pending) ||
-            !samePacks(state.groups.get(id + ':' + tradable)?.packs,pending) ||
+            !samePacks(displayed,pending) ||
             !pending.every((p,j) => !api.hidden(p) && signature(p) === types[from+j]) ||
             !tile?.isConnected || !visible(tile)) return false;
       }
@@ -1868,6 +1950,7 @@ function createFodderPackBatch(w) {
           new Set([piles.PURCHASED,piles.CLUB,piles.STORAGE,piles.TRANSFER]).size !== 4 ||
           ['requestUnassignedItems','move','searchStorageItems','requestTransferItems'].some(k => typeof service[k] !== 'function'))
         throw new Error('EA 开包分配接口未就绪');
+      task.resume = pausePackEffects(view);
       await syncBeforeOpening();
       if ((await unassigned()).length) throw new Error('请先处理原有未分配物品，尚未开包');
       for (const [index, group] of plan.entries()) {
@@ -1877,8 +1960,10 @@ function createFodderPackBatch(w) {
           const result = await request('正在开第 ' + (opened + 1) + ' 包', () => {
             // Recheck the entire outstanding selection after the delay, including future groups.
             if (!matchesPlan(index,offset)) throw new Error('组合包列表已变化，请重新选择');
+            task.opening = pack;
             return pack.open();
           });
+          task.opening = null;
           opened++;
           check();
           const contents = itemList(result), ids = keys(contents);
@@ -1919,6 +2004,11 @@ function createFodderPackBatch(w) {
     } catch (error) {
       show(error.message + '。未继续开包，请核对组合包和未分配区。');
     } finally {
+      try {
+        if (task.render && scope() === owner && views.has(view) && view.getRootElement()?.isConnected &&
+            api.controller()?.getView() === view) task.render(view);
+      } catch (error) { console.warn('[Fodder 批量开包] 请重新进入商店核对列表',error); }
+      try { task.resume?.(); } catch {}
       job = null;
       if (button.isConnected) button.disabled = false;
       action.disabled = false; action.textContent = '关闭'; action.onclick = () => panel.close();
@@ -1939,16 +2029,16 @@ function createFodderPackBatch(w) {
       }
     }
   }
-  return Object.freeze({ mount, get running() { return !!job; } });
+  return Object.freeze({ mount, deferRedraw, get running() { return !!job; } });
 }
 
-/* Card picker. Public FUTBIN data or Gallery roster -> exact EA resource ID -> native card and buyer.
+/* Card picker. FUTBIN, Gallery or EA concepts -> exact EA resource ID -> native card and buyer.
  * This module never submits to Gallery, lists/sells cards, or implements transfer-market requests.
  */
 function createFodderLatestCards(w, channel) {
   'use strict';
   const d = w.document, YEAR = 27, VERSION = '0.5.4';
-  const MAX_PER_CARD = 20, MAX_TOTAL_COPIES = 100, RETRY_INTERVAL = 5 * 60 * 1000;
+  const MAX_PER_CARD = 20, MAX_TOTAL_COPIES = 100;
   const LIST_URL = `https://www.futbin.com/${YEAR}/squads`;
   const FODDER_SOURCE = `https://www.futbin.com/${YEAR}/squad-building-challenges/cheapest-item-score`;
   const LIST_TTL = 10 * 60 * 1000, PRICE_TTL = 5 * 60 * 1000;
@@ -1959,10 +2049,11 @@ function createFodderLatestCards(w, channel) {
   let variantFilter = 'all';
   const entries = new Map();
   const modeLabels = { latest: '最新卡', gallery: '自由选购', fodder: '献祭卡' };
-  let mode = 'latest', galleryCategory = '', selectedOnly = false, fodderGroups = [];
+  let mode = 'latest', selectedOnly = false, fodderGroups = [];
+  let galleryCategory = '', galleryQuery = '', galleryMatches = [];
   const selected = new Map(), quantities = new Map();
   let selectionScope = null;
-  const lastBatch = { latest: null, gallery: null, fodder: null };
+  const lastBatch = { latest: null, fodder: null };
   const selectedFrom = source => [...selected.values()].filter(c => c.source === source);
   let entities = new Map(), cards = new Map(), views = [], buyViews = [];
   let currentRun = null, starting = false, statusTimer = null, entryTimer = null;
@@ -2188,9 +2279,10 @@ function createFodderLatestCards(w, channel) {
     }
     return rows;
   }
-  const variantName = c => c.source === 'gallery' ? '收藏馆准确版本' : c.source === 'fodder' ? '基础金卡' : c.variant === 'holo' ? '签名／全息版' : '普通版';
+  const variantName = c => c.eaConcept ? `${c.rating} 分 · 版本 ${c.resourceId}` :
+    c.source === 'gallery' ? '收藏馆准确版本' : c.source === 'fodder' ? '基础金卡' : c.variant === 'holo' ? '签名／全息版' : '普通版';
   const purchaseName = c => `${c.name} · ${variantName(c)}`;
-  const filteredRows = () => selectedOnly ? Array.from(selected.values()) :
+  const filteredRows = () => selectedOnly ? Array.from(selected.values()) : mode === 'gallery' ? current?.rows || [] :
     (batchCache.get(current?.slug)?.rows || []).filter(c => mode !== 'latest' || variantFilter === 'all' || c.variant === variantFilter);
   function saveCatalogue() { safe(() => w.localStorage.setItem(cacheKey, JSON.stringify({ at: listAt, squads }))); }
   function parsePlayer(data, row, plat) {
@@ -2335,27 +2427,32 @@ function createFodderLatestCards(w, channel) {
     const group = current;
     showMessage(`${group.rating} 评分 · ${group.rows.length} 张 · ${group.rows.filter(eligible).length} 张可选 · ${group.rows[0].platform === 'PC' ? 'PC' : '主机'}参考价`);
   }
-  async function conceptItems(ids) {
+  async function conceptPage(filters) {
     assertYear();
-    const result = new Map();
     if (!w.UTSearchCriteriaDTO || !w.services?.Item?.searchConceptItems) throw new Error('游戏卡片查询组件尚未就绪');
-    for (let i = 0; i < ids.length; i += 30) {
-      const batch = ids.slice(i, i + 30), owner = {};
-      const response = await new Promise((resolve, reject) => {
-        let observable, settled = false;
-        const finish = (ok, value) => {
-          if (settled) return; settled = true; w.clearTimeout(timer);
-          safe(() => observable.unobserve(owner)); ok ? resolve(value) : reject(value);
-        };
-        const timer = w.setTimeout(() => finish(false, new Error('游戏卡片读取超时，未发起购买')), 20000);
-        try {
-          const criteria = new w.UTSearchCriteriaDTO(); criteria.count = 200; criteria.defId = batch;
-          observable = w.services.Item.searchConceptItems(criteria);
-          observable.observe(owner, (_event, value) => finish(true, value));
-        } catch (e) { finish(false, e); }
-      });
-      if (!response?.success || !Array.isArray(response.response?.items)) throw new Error('游戏未返回可确认的球员卡数据');
-      for (const item of response.response.items) {
+    const owner = {};
+    const response = await new Promise((resolve, reject) => {
+      let observable, settled = false;
+      const finish = (ok, value) => {
+        if (settled) return; settled = true; w.clearTimeout(timer);
+        safe(() => observable.unobserve(owner)); ok ? resolve(value) : reject(value);
+      };
+      const timer = w.setTimeout(() => finish(false, new Error('游戏卡片读取超时，未发起购买')), 20000);
+      try {
+        const criteria = Object.assign(new w.UTSearchCriteriaDTO(), { count: 200 }, filters);
+        observable = w.services.Item.searchConceptItems(criteria);
+        observable.observe(owner, (_event, value) => finish(true, value));
+      } catch (e) { finish(false, e); }
+    });
+    if (!response?.success || !Array.isArray(response.response?.items)) throw new Error('游戏未返回可确认的球员卡数据');
+    return response.response;
+  }
+  async function conceptItems(ids, active = () => true) {
+    const result = new Map();
+    for (let i = 0; i < ids.length && active(); i += 30) {
+      const batch = ids.slice(i, i + 30);
+      const { items } = await conceptPage({ defId: batch });
+      for (const item of items) {
         const rid = Number(item && item.definitionId);
         if (batch.includes(rid) && safe(() => item.isPlayer(), false)) result.set(rid, item);
       }
@@ -2374,7 +2471,11 @@ function createFodderLatestCards(w, channel) {
     const r = safe(() => w.__fodderGalleryRetry5m.status());
     return !!w.__fgPackBatch?.running || !!w.__fc27Tasks?.busy || !!w.info?.run?.smartSbc || !!w.info?.run?.highValue || !!currentRun?.running || starting || !!(r && r.phase !== 'idle') || !!safe(() => w.__fodder.gallery.run.running, false);
   }
-  function eligible(c) { return c && c.status === 'ready' && c.market && c.price > 0 && entities.has(c.resourceId); }
+  const needsCap = c => c.source === 'gallery' && c.market && c.price === 0;
+  function eligible(c) {
+    return c && c.status === 'ready' && c.market && entities.has(c.resourceId) &&
+      (c.price > 0 || (needsCap(c) && w.__fodderLatestBridge?.manualCaps === true));
+  }
   function destroyViews() { for (const view of views) safe(() => view.dealloc()); views = []; }
   function nativeFace(c, small = false, bucket = views) {
     const holder = el('div', small ? 'fgnew-mini-face' : 'fgnew-card-face');
@@ -2459,12 +2560,16 @@ function createFodderLatestCards(w, channel) {
     if (banner) { banner.hidden = ready; setText(banner, failure || '正在连接原购买组件，尚不能开始购买…'); }
     const list = Array.from(selected.values());
     const copies = list.reduce((sum, c) => sum + selectedQuantity(c.resourceId), 0);
-    setText(picker.querySelector('.fgnew-count'), `已选 ${list.length} 种 · 合计 ${copies} 张 · 参考总价 ${format(list.reduce((sum, c) => sum + c.price * selectedQuantity(c.resourceId), 0))}`);
+    const missing = list.filter(needsCap).length;
+    const total = list.reduce((sum, c) => sum + c.price * selectedQuantity(c.resourceId), 0);
+    const summary = missing ? (total ? `有价卡小计 ${format(total)} · ` : '') + `${missing} 种待设限价` : `参考总价 ${format(total)}`;
+    setText(picker.querySelector('.fgnew-count'), `已选 ${list.length} 种 · 合计 ${copies} 张 · ${summary}`);
     const b = picker.querySelector('.fgnew-purchase'); if (b) b.disabled = !list.length || loading || listing || !ready;
     const bulk = picker.querySelector('.fgnew-bulk-qty'); if (bulk) bulk.disabled = !list.length || loading;
+    if (mode === 'gallery') picker.querySelector('.fgnew-select-visible').disabled = loading || !current || selectedOnly;
     const review = picker.querySelector('.fgnew-review');
     if (review) {
-      const back = mode === 'gallery' ? '返回球队名单' : mode === 'fodder' ? '返回评分名单' : '返回批次名单';
+      const back = mode === 'gallery' ? '返回选卡' : mode === 'fodder' ? '返回评分名单' : '返回批次名单';
       setText(review, selectedOnly ? back : `查看已选（${selected.size}）`);
       review.classList.toggle('active', selectedOnly);
     }
@@ -2475,7 +2580,7 @@ function createFodderLatestCards(w, channel) {
       const picked = selected.get(Number(n.dataset.fgnewCard));
       const note = n.querySelector('.fgnew-card-note');
       if (note) setText(note, picked?.source && picked.source !== mode && !selectedOnly
-        ? `已从${modeLabels[picked.source]}选入 · ${format(picked.price)} 金币` : note.dataset.hint);
+        ? `已从${modeLabels[picked.source]}选入 · ${needsCap(picked) ? '待设限价' : format(picked.price) + ' 金币'}` : note.dataset.hint);
       const tile = n.closest('.fgnew-card-tile');
       if (!tile) continue;
       tile.classList.toggle('selected', on);
@@ -2490,9 +2595,13 @@ function createFodderLatestCards(w, channel) {
     }
   }
   function renderCards() {
-    if (!picker || (!current && !selectedOnly)) return;
+    if (!picker || (!current && !selectedOnly && mode !== 'gallery')) return;
     destroyViews();
     const grid = picker.querySelector('.fgnew-grid'); grid.replaceChildren();
+    if (mode === 'gallery' && !selectedOnly && !current) {
+      renderGalleryMatches(grid);
+      renderVariantFilters(); updateSummary(); return;
+    }
     const list = filteredRows();
     for (const c of list) {
       const tile = el('div', 'fgnew-card-tile');
@@ -2512,7 +2621,7 @@ function createFodderLatestCards(w, channel) {
       b.append(el('span', 'fgnew-card-tick', '+'), nativeFace(c), el('span', 'fgnew-variant-label ' + (c.variant || 'normal'), labelText), el('strong', 'fgnew-card-name', c.name));
       if (c.source === 'fodder') {
         if (selectedOnly) b.append(el('span', 'fgnew-card-price', `${c.rating} 分档 · ${format(c.price)} 金币`));
-      } else b.append(el('span', 'fgnew-card-price', c.price > 0 ? format(c.price) + ' 金币' : '暂无参考价'));
+      } else b.append(el('span', needsCap(c) ? 'fgnew-card-price fgnew-unquoted' : 'fgnew-card-price', c.price > 0 ? format(c.price) + ' 金币' : '暂无参考价'));
       const hint = c.error || (c.source === 'gallery' && c.collected ? '已收藏／曾拥有 · 仍可购买' : c.status === 'ready' ? '点击卡面选择' : '正在核对游戏版本…');
       const note = el('span', 'fgnew-card-note', hint); note.dataset.hint = hint;
       b.append(note); tile.append(b);
@@ -2529,7 +2638,7 @@ function createFodderLatestCards(w, channel) {
       const plus = button('+', () => setSelectedQuantity(c.resourceId, selectedQuantity(c.resourceId) + 1), 'fgnew-qty-plus');
       qtyBox.append(label, minus, field, plus); tile.append(qtyBox); grid.append(tile);
     }
-    if (!list.length) grid.append(el('p', 'fgnew-empty', loading ? '读取这一版本的卡片中…' : '当前筛选没有已读取的卡片；请查看上方加载提示。'));
+    if (!list.length) grid.append(el('p', 'fgnew-empty', selectedOnly ? '还没有选卡。' : loading ? '正在读取球员卡…' : '当前名单没有可显示的球员卡。'));
     renderVariantFilters(); updateSummary();
   }
   function renderTabs() {
@@ -2557,7 +2666,7 @@ function createFodderLatestCards(w, channel) {
     const host = picker && picker.querySelector('.fgnew-variants'); if (!host) return;
     host.hidden = mode !== 'latest';
     if (mode !== 'latest') {
-      const label = mode === 'gallery' ? '全选本队可购卡' : '全选本档可购卡';
+      const label = mode === 'gallery' ? '全选当前可购卡' : '全选本档可购卡';
       setText(picker.querySelector('.fgnew-select-visible'), selectedOnly ? '全选已显示可购卡' : label); return;
     }
     const rows = batchCache.get(current?.slug)?.rows || [];
@@ -2581,7 +2690,8 @@ function createFodderLatestCards(w, channel) {
     if (selectionScope !== scope) {
       selected.clear(); quantities.clear();
       selectionScope = scope;
-      current = lastBatch.latest = lastBatch.gallery = lastBatch.fodder = null;
+      current = lastBatch.latest = lastBatch.fodder = null;
+      galleryCategory = galleryQuery = ''; galleryMatches = [];
       fodderGroups = []; batchCache.clear(); entities.clear();
     }
     return scope;
@@ -2595,59 +2705,164 @@ function createFodderLatestCards(w, channel) {
       throw new Error('收藏馆名单尚未就绪，请先打开原收藏馆，再重试');
     return groups;
   }
-  function galleryBatch(group, set) {
-    return { slug: 'gallery:' + JSON.stringify([group.slug, set.slug]), cat: group.slug,
-      setSlug: set.slug, name: String(set.name || set.slug) };
+  // EA's player picker reads this local directory. A player ID only narrows the
+  // concept search. It is never used as a substitute for a returned card version.
+  function playerNameKey(value) {
+    return norm(value).toLowerCase().normalize('NFKD').replace(/\p{M}/gu, '')
+      .replace(/ø/g, 'o').replace(/ł/g, 'l').replace(/æ/g, 'ae').replace(/ß/g, 'ss')
+      .replace(/[^\p{L}\p{N}]/gu, '');
+  }
+  function findGalleryPlayers(players, query) {
+    const key = playerNameKey(query);
+    if (!key) throw new Error('请输入球员姓名或常用名。');
+    if (!Array.isArray(players) || !players.length) throw new Error('EA 球员名录尚未就绪，请稍后重试。');
+    const matches = [];
+    for (const p of players) {
+      if (!Number.isSafeInteger(p?.id) || p.id <= 0) continue;
+      const full = norm([p.firstName, p.lastName].join(' ')), name = norm(p.commonName || p.name || full);
+      if (!name) continue;
+      const names = [name, full, p.lastName].map(playerNameKey);
+      if (!names.some(s => s.includes(key))) continue;
+      const rank = names.includes(key) ? 0 : names.some(s => s.startsWith(key)) ? 1 : 2;
+      matches.push({ id: p.id, name, full, rating: Number(p.rating) || 0, nationId: p.nationId, rank });
+    }
+    return matches.sort((a, b) => a.rank - b.rank || b.rating - a.rating || a.name.localeCompare(b.name));
+  }
+  function openGalleryPlayer(player) {
+    loadGallerySet({ slug: 'gallery:player:' + player.id, playerId: player.id, name: player.name });
+  }
+  function renderGalleryMatches(grid) {
+    for (const player of galleryMatches.slice(0, 30)) {
+      const nation = safe(() => w.UTLocalizationUtil.nationIdToName(player.nationId, w.services.Localization));
+      const choice = button('', () => openGalleryPlayer(player), 'fgnew-player-choice');
+      choice.append(el('strong', '', player.name));
+      if (player.full && player.full !== player.name) choice.append(el('span', '', player.full));
+      choice.append(el('span', '', [player.rating ? player.rating + ' 分' : '', nation, '#' + player.id].filter(Boolean).join(' · ')));
+      choice.disabled = loading;
+      grid.append(choice);
+    }
+  }
+  function searchGalleryPlayer(value) {
+    if (loading || !picker) return;
+    galleryCategory = ''; current = null; selectedOnly = false; galleryMatches = [];
+    try {
+      assertYear(); syncSharedScope();
+      galleryQuery = norm(value);
+      galleryMatches = findGalleryPlayers(safe(() => w.repositories.Item.getStaticData()), galleryQuery);
+      if (galleryMatches.length === 1) { openGalleryPlayer(galleryMatches[0]); return; }
+      const count = galleryMatches.length;
+      showMessage(count ? '找到 ' + count + ' 名球员，请选择一人查看卡片。' + (count > 30 ? '仅显示前 30 名，可补充姓名缩小范围。' : '')
+        : '没有找到匹配的球员，请试试 EA 卡面上的姓名或常用名。');
+    } catch (error) { showMessage(error.message, true); }
+    renderTabs(); renderCards();
+    picker.querySelector('.fgnew-player-name')?.focus();
+  }
+  const EREDIVISIE = 10;
+  function eredivisieTeams() {
+    const teams = safe(() => w.repositories.TeamConfig.getTeams());
+    if (!Array.isArray(teams)) return [];
+    return teams.filter(t => t?.league === EREDIVISIE && Number.isSafeInteger(t.id) && t.id > 0 && typeof t.name === 'string' && norm(t.name))
+      .map(t => ({ slug: String(t.id), name: t.name, teamId: t.id })).sort((a, b) => a.name.localeCompare(b.name));
   }
   function renderGallerySelectors(host) {
-    let groups; try { groups = galleryGroups(); } catch (_) { return; }
-    const group = groups.find(g => g.slug === galleryCategory) || groups[0];
-    galleryCategory = group.slug;
+    const search = el('div', 'fgnew-player-search'), field = el('input', 'fgnew-player-name');
+    field.type = 'search'; field.placeholder = '球员姓名或常用名'; field.value = galleryQuery;
+    field.setAttribute('aria-label', '球员姓名'); field.autocomplete = 'off'; field.maxLength = 80;
+    const submit = button('搜索', () => searchGalleryPlayer(field.value));
+    field.disabled = submit.disabled = loading || !w.__fodderGalleryBridge;
+    field.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || event.isComposing) return;
+      event.preventDefault(); event.stopPropagation(); submit.click();
+    });
+    search.append(field, submit); host.append(search);
+    if (!w.__fodderGalleryBridge) return;
+    const groups = safe(galleryGroups, []).slice();
+    const dutch = { slug: 'ea:eredivisie', name: '荷甲 / Eredivisie', sets: eredivisieTeams() };
+    if (dutch.sets.length && !groups.some(g => g.slug === dutch.slug)) groups.push(dutch);
+    const group = groups.find(g => g.slug === galleryCategory);
     const addSelect = (label, cls, rows, value, changed) => {
       const wrap = el('label', 'fgnew-gallery-label', label), select = el('select', cls);
       select.setAttribute('aria-label', label);
+      const placeholder = el('option', '', '请选择'); placeholder.value = ''; select.append(placeholder);
       for (const row of rows) { const option = el('option', '', String(row.name || row.slug)); option.value = row.slug; select.append(option); }
-      select.value = value; select.disabled = loading;
+      select.value = value || ''; select.disabled = loading || !rows.length;
       select.addEventListener('change', () => changed(select.value)); wrap.append(select); host.append(wrap);
     };
-    addSelect('分类', 'fgnew-gallery-category', groups, group.slug, slug => {
-      const next = groups.find(g => g.slug === slug); galleryCategory = slug; selectedOnly = false;
-      if (next?.sets.length) loadGallerySet(galleryBatch(next, next.sets[0])); else { current = null; renderTabs(); picker.querySelector('.fgnew-grid').replaceChildren(); showMessage('该分类暂无球队名单。'); }
-    });
-    addSelect('球队 / 套装', 'fgnew-gallery-set', group.sets, current?.cat === group.slug ? current.setSlug : '', slug => {
-      const set = group.sets.find(s => s.slug === slug); if (set) { selectedOnly = false; loadGallerySet(galleryBatch(group, set)); }
+    const chooseCategory = slug => {
+      galleryCategory = slug; galleryQuery = ''; galleryMatches = []; current = null; selectedOnly = false;
+      renderTabs(); renderCards();
+      showMessage(slug && !groups.find(g => g.slug === slug)?.sets.length ? '该分类暂无球队名单。' : galleryPrompt());
+    };
+    addSelect('分类', 'fgnew-gallery-category', groups, galleryCategory, chooseCategory);
+    addSelect('球队 / 套装', 'fgnew-gallery-set', group?.sets || [], current?.setSlug, slug => {
+      const set = group?.sets.find(s => s.slug === slug);
+      if (!set) { chooseCategory(galleryCategory); return; }
+      selectedOnly = false;
+      loadGallerySet({ slug: 'gallery:' + JSON.stringify([group.slug, set.slug]), cat: group.slug,
+        setSlug: set.slug, name: String(set.name || set.slug), teamId: group === dutch ? set.teamId : null });
     });
   }
-  function galleryMarketable(item, quote) {
-    if (!item || !Number.isFinite(Number(quote)) || Number(quote) <= 0) return false;
+  function galleryPrompt() {
+    if (!w.__fodderGalleryBridge) return '';
+    if (galleryMatches.length) return '请选择一名球员查看卡片。';
+    if (galleryCategory) return '请选择球队或套装。';
+    if (!safe(galleryGroups)) return '收藏馆分类尚未就绪，可先按姓名搜索。点击刷新可重试。';
+    return '输入球员姓名后按回车搜索，或选择分类和球队。';
+  }
+  function galleryPriceRange(item) {
+    if (!item) return null;
     let range = null;
     try { range = item.getPriceLimits?.(); } catch (_) {}
-    // EA concept items default itemPriceLimits to null. This is missing listing metadata,
-    // not proof of a reward/unmarketable version; the core already supplied an exact quote.
-    if (!range || range.minimum == null || range.maximum == null) return true;
-    const min = Number(range.minimum), max = Number(range.maximum);
-    return Number.isFinite(min) && Number.isFinite(max) && min > 0 && max >= min;
+    // Concept items often lack listing metadata. Keep explicit invalid bounds
+    // blocked even when the quote is missing, and never suggest a bid amount.
+    const min = Number(range?.minimum ?? 150), max = Number(range?.maximum ?? 15000000);
+    if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max) || min <= 0 || max < min || max < 200 || min > 15000000) return null;
+    return { min:Math.max(200,min), max:Math.min(15000000,max) };
   }
-  async function refreshGalleryQuotes(rows, plat, scope, active) {
-    // Refresh the current team and every selected version across other teams together.
-    const all = new Map([...selectedFrom('gallery'), ...rows].map(c => [c.resourceId, c]));
+  async function galleryConcepts(batch) {
+    const filters = batch.playerId ? { defId: [batch.playerId] } : { league: EREDIVISIE, club: batch.teamId };
+    const { items, endOfList } = await conceptPage({ type: 'player', offset: 0, ...filters });
+    const incoming = new Map(), cards = [];
+    for (const item of items) {
+      if (!safe(() => item.isPlayer())) continue;
+      if (batch.playerId ? item.databaseId !== batch.playerId
+        : item.leagueId !== EREDIVISIE || item.teamId !== batch.teamId) continue;
+      const id = Number(item.definitionId), rating = Number(item.rating);
+      if (!Number.isSafeInteger(id) || id <= 0 || !Number.isInteger(rating) || rating < 1 || rating > 99 || incoming.has(id)) continue;
+      const name = batch.playerId ? batch.name : norm(safe(() => item.getStaticData().name));
+      if (!name) continue;
+      incoming.set(id, item); cards.push({ id, name, rating });
+    }
+    if (items.length && !cards.length) throw new Error('EA 返回的卡片与所选球员或球队不匹配，已停止读取。');
+    cards.sort((a, b) => b.rating - a.rating || a.name.localeCompare(b.name));
+    return { cards, incoming, partial: endOfList === false || (items.length === 200 && !endOfList) };
+  }
+  async function refreshGalleryQuotes(rows, plat, scope, active, { incoming = new Map(), includeSelected = true } = {}) {
+    // Reuse the matched EA concepts. Only an explicit refresh needs the rest of
+    // the shopping list when browsing by name or Eredivisie club.
+    const all = new Map([...(includeSelected ? selectedFrom('gallery') : []), ...rows].map(c => [c.resourceId, c]));
     const ids = Array.from(all.keys()), quotes = {};
     for (let i = 0; i < ids.length; i += 200) {
       Object.assign(quotes, await w.__fodderGalleryBridge.prices(ids.slice(i, i + 200), plat));
       if (!active()) return;
     }
-    const incoming = ids.length ? await conceptItems(ids) : new Map();
+    const missing = ids.filter(id => !incoming.has(id));
+    if (missing.length) {
+      const extra = await conceptItems(missing, active);
+      for (const [id, item] of extra) incoming.set(id, item);
+    }
     if (!active()) return;
     if (accountScope() !== scope) throw new Error('账号或平台已改变，请重新打开自由选购');
     const updated = new Map();
     for (const [id, old] of all) {
       const item = incoming.get(id);
-      const price = Number(quotes[id]) || 0;
-      const market = galleryMarketable(item, price);
-      const c = Object.assign({}, old, { price, market, platform: plat, priceAt: Date.now(), scope,
+      const price = Number(quotes[id] ?? 0), limits = galleryPriceRange(item);
+      const market = !!limits && Number.isSafeInteger(price) && price >= 0;
+      const c = Object.assign({}, old, { price, market, limits, platform: plat, priceAt: Date.now(), scope,
         status: item ? 'ready' : 'error', rating: item?.rating ?? old.rating,
-        error: !item ? '游戏未匹配到同一卡片编号，暂不可购买' : !Number.isFinite(price) || price <= 0
-          ? '暂无准确版本参考价，暂不可购买' : !market ? '该版本的价格范围明确不可交易，暂不可购买' : '' });
+        error: !item ? '游戏未匹配到同一卡片编号，暂不可购买' : !limits
+          ? '该版本的价格范围明确不可交易，暂不可购买' : !market ? '报价数据异常，请刷新重试'
+          : price === 0 ? (w.__fodderLatestBridge?.manualCaps ? '可选入，购买前手填最高买价' : '限价接口未接入，暂不可购买') : '' });
       if (item) entities.set(id, item);
       cards.set(id, c); updated.set(id, c);
       if (selected.get(id)?.source === 'gallery') { if (eligible(c)) selected.set(id, c); else removeSelected(id); }
@@ -2661,34 +2876,40 @@ function createFodderLatestCards(w, channel) {
     loading = true;
     try {
       assertYear(); const plat = platform(), scope = syncSharedScope();
-      current = batch; galleryCategory = batch.cat;
-      renderTabs(); renderCards(); updateSummary();
+      if (!w.__fodderGalleryBridge) throw new Error('自由选购接口尚未就绪，请刷新页面。');
+      current = batch && { ...batch, rows: [] };
+      if (batch) {
+        galleryCategory = batch.cat || ''; galleryMatches = [];
+      }
+      renderTabs(); renderCards();
       if (refreshShared) {
+        showMessage('正在刷新已选球员的价格…');
         await refreshOtherSources(plat, scope, active);
         if (!active()) return;
       }
-      showMessage(`读取 ${batch.name}；已收藏／曾拥有的球员也可选择…`);
-      const set = await w.__fodderGalleryBridge.load(batch.cat, batch.setSlug);
-      if (!picker || gen !== generation) return;
+      if (!batch) {
+        await refreshGalleryQuotes([], plat, scope, active);
+        if (active()) showMessage(selected.size ? '已刷新清单中的球员价格。' : galleryPrompt());
+        return;
+      }
+      showMessage(`正在读取 ${batch.name} 的球员卡…`);
+      const eaConcept = !!(batch.playerId || batch.teamId);
+      const set = eaConcept ? await galleryConcepts(batch) : await w.__fodderGalleryBridge.load(batch.cat, batch.setSlug);
+      if (!active()) return;
+      if (accountScope() !== scope) throw new Error('账号或平台已改变，请重新打开自由选购');
       if (!Array.isArray(set?.cards) || set.cards.length > 2000 || set.cards.some(c => !Number.isSafeInteger(c.id) || c.id <= 0) ||
           new Set(set.cards.map(c => c.id)).size !== set.cards.length) throw new Error('收藏馆准确版本名单结构已变化，已停止读取');
       const rows = set.cards.map(c => ({ source: 'gallery', resourceId: c.id, name: String(c.name || c.id), rating: c.rating,
-        collected: c.collected === true, batch: batch.slug, scope, status: 'loading', error: '' }));
-      batchCache.set(batch.slug, { rows }); renderCards();
-      const updated = await refreshGalleryQuotes(rows, plat, scope, active);
+        collected: c.collected === true, eaConcept, batch: batch.slug, scope, status: 'loading', error: '' }));
+      const updated = await refreshGalleryQuotes(rows, plat, scope, active,
+        eaConcept ? { incoming: set.incoming, includeSelected: refreshShared } : {});
       if (!active()) return;
-      batchCache.set(batch.slug, { rows: rows.map(c => updated.get(c.resourceId)) });
-      renderCards(); showMessage(`${batch.name} · ${rows.length} 张 · ${rows.filter(c => eligible(updated.get(c.resourceId))).length} 张可选。切换球队会保留选择，买到后默认留在未分配区。`);
+      const priced = rows.map(c => updated.get(c.resourceId));
+      current.rows = priced;
+      showMessage(`${batch.name} · ${priced.length} 张 · ${priced.filter(eligible).length} 张可选` +
+        (eaConcept && set.partial ? '。EA 只返回了部分卡片。' : ''));
     } catch (error) { if (picker && gen === generation) showMessage(error.message, true); }
-    finally { if (gen === generation) { loading = false; renderTabs(); renderVariantFilters(); updateSummary(); } }
-  }
-  function loadGallery(refreshShared = false) {
-    try {
-      const groups = galleryGroups(), group = groups.find(g => g.slug === current?.cat) || groups.find(g => g.sets.length);
-      if (!group) throw new Error('收藏馆暂无球队名单');
-      const set = group.sets.find(s => s.slug === current?.setSlug) || group.sets[0];
-      loadGallerySet(galleryBatch(group, set), refreshShared);
-    } catch (error) { showMessage(error.message, true); updateSummary(); }
+    finally { if (active()) { loading = false; renderTabs(); renderCards(); } }
   }
   async function loadBatch(batch, force = false) {
     if (loading || !picker) return;
@@ -2813,7 +3034,7 @@ function createFodderLatestCards(w, channel) {
   }
   function closePicker() {
     if (dialog) { closeDialog(); if (dialog) return; }
-    lastBatch[mode] = current;
+    if (mode !== 'gallery') lastBatch[mode] = current;
     generation++; loading = false; listing = false;
     if (picker) picker.remove(); picker = null; destroyViews();
     const entry = entries.get(mode);
@@ -2823,12 +3044,13 @@ function createFodderLatestCards(w, channel) {
     if (picker) return;
     if (nativeBusy()) { w.alert('当前已有购买任务，请先停止或等待它结束。'); return; }
     mode = nextMode; selectedOnly = false;
-    current = lastBatch[mode];
+    current = lastBatch[mode] || null;
+    galleryCategory = galleryQuery = ''; galleryMatches = [];
     try { syncSharedScope(); } catch (error) { w.alert(error.message); return; }
     const gallery = mode === 'gallery', fodder = mode === 'fodder', titleText = modeLabels[mode];
     installStyles();
     picker = el('div', 'fgnew-overlay'); picker.id = 'fgnew-picker-overlay';
-    const shell = el('section', 'fgnew-shell'); shell.setAttribute('role', 'dialog'); shell.setAttribute('aria-modal', 'true');
+    const shell = el('section', gallery ? 'fgnew-shell fgnew-gallery-shell' : 'fgnew-shell'); shell.setAttribute('role', 'dialog'); shell.setAttribute('aria-modal', 'true');
     shell.setAttribute('aria-label', titleText);
     const header = el('header', 'fgnew-header');
     const topTabs = el('div', 'fgnew-mode-tabs');
@@ -2839,10 +3061,11 @@ function createFodderLatestCards(w, channel) {
     header.append(topTabs, button('关闭', closePicker));
     const intro = el('div', 'fgnew-intro');
     const title = el('div'); title.append(el('h2', '', titleText), el('p', '', gallery
-      ? '收藏馆全部球队 · 已收藏也可选 · 三个选卡页共用清单'
+      ? '跨联赛搜球员 · 缺价可手填限价 · v' + VERSION
       : fodder ? '83 分起的基础金卡 · 每档最多 10 张 · 三个选卡页共用清单' : '最近3批活动阵容 · 普通版和签名／全息版分别选入共用清单'));
     intro.append(title); if (!gallery) intro.append(link('FUTBIN 来源', fodder ? FODDER_SOURCE : LIST_URL));
-    const tabs = el('div', 'fgnew-batches'); tabs.setAttribute('role', 'tablist');
+    const tabs = el('div', gallery ? 'fgnew-batches fgnew-gallery-filters' : 'fgnew-batches');
+    tabs.setAttribute('role', gallery ? 'group' : 'tablist');
     const tools = el('div', 'fgnew-tools');
     tools.append(button('全选本批可购卡', () => {
       if (loading || !current) return;
@@ -2855,11 +3078,12 @@ function createFodderLatestCards(w, channel) {
       updateSummary();
     }, 'fgnew-select-visible'), button('查看已选', () => {
       selectedOnly = !selectedOnly; renderCards();
-      showMessage(selectedOnly ? '以下为已选球员，可逐张调整数量或取消选择。' : '点击卡面选择球员，切换名单会保留已选球员。');
+      showMessage(selectedOnly ? '以下为已选球员，可逐张调整数量或取消选择。'
+        : gallery && !current ? galleryPrompt() : '点击卡面选择球员，切换名单会保留已选球员。');
     }, 'fgnew-review'),
       button('清空选择', () => { selected.clear(); quantities.clear(); if (selectedOnly) renderCards(); else updateSummary(); }),
-      button(gallery ? '刷新球队 / 价格' : fodder ? '刷新榜单 / 价格' : '刷新批次 / 价格',
-        () => gallery ? loadGallery(true) : fodder ? loadFodder(true) : loadList(true)));
+      button(gallery ? '刷新名单 / 价格' : fodder ? '刷新榜单 / 价格' : '刷新批次 / 价格',
+        () => gallery ? loadGallerySet(current, true) : fodder ? loadFodder(true) : loadList(true)));
     if (fodder) tools.append(bulkQuantityControl());
     const variants = el('div', 'fgnew-variants'); variants.setAttribute('role', 'group'); variants.setAttribute('aria-label', '卡片版本筛选');
     for (const type of ['all', 'normal', 'holo']) {
@@ -2882,7 +3106,10 @@ function createFodderLatestCards(w, channel) {
       else if (e.key === 'Enter' || e.key === ' ') e.stopPropagation();
     });
     if (!bridgeReady && bridgeError) showMessage('新卡购买接口未接入：' + bridgeError, true);
-    if (gallery) loadGallery(); else if (fodder) loadFodder(); else loadList(false);
+    if (gallery) {
+      renderTabs(); renderCards(); showMessage(galleryPrompt());
+      if (w.matchMedia('(pointer: fine)').matches) picker.querySelector('.fgnew-player-name')?.focus();
+    } else if (fodder) loadFodder(); else loadList(false);
   }
   function closeDialog() {
     if (!dialog) return;
@@ -2962,16 +3189,19 @@ function createFodderLatestCards(w, channel) {
     const totalCopies = targets.reduce((n, c) => n + c.need, 0);
     if (totalCopies > MAX_TOTAL_COPIES) { showMessage('本次购买数量超过100张，请减少数量。', true); return; }
     const multi = targets.some(c => c.need > 1);
+    const manual = targets.filter(needsCap);
     if (targets.some(c => c.platform !== platform())) { showMessage('价格平台已改变，请先刷新价格', true); return; }
     if (targets.some(c => c.scope && c.scope !== safe(accountScope))) { showMessage('账号已改变，请重新打开选卡面板', true); return; }
     if (targets.some(c => Date.now() - c.priceAt > PRICE_TTL)) { showMessage('所选卡的参考价格已超过5分钟，请先刷新价格后重新确认', true); return; }
     const ownDialog = dialog = el('div', 'fgnew-overlay fgnew-buy-overlay'); ownDialog.id = 'fgnew-buy-overlay';
     const modal = el('section', 'fgnew-shell fgnew-buy-shell'); modal.dataset.fgLatestBuy = 'true';
+    modal.dataset.fgMulti = String(multi);
     const purchaseTitle = targets.some(c => c.source !== mode)
       ? '自定义清单购买' : modeLabels[mode] + '购买';
     modal.setAttribute('role', 'dialog'); modal.setAttribute('aria-modal', 'true'); modal.setAttribute('aria-label', purchaseTitle);
     const head = el('header', 'fgnew-header'); head.append(el('h2', '', purchaseTitle));
     const body = el('div', 'fgnew-buy-body'), tableWrap = el('div', 'fgnew-buy-table');
+    if (manual.length) tableWrap.classList.add('fgnew-with-caps');
     const table = el('table'); table.innerHTML = '<thead><tr><th>总评</th><th>球员</th><th>状态</th><th>价格</th></tr></thead>';
     const tbody = el('tbody'); table.append(tbody); tableWrap.append(table);
     const rows = new Map(), boughtCounts = new Map(), payments = new Map(), lastOutcome = new Map();
@@ -2992,13 +3222,26 @@ function createFodderLatestCards(w, channel) {
       icon.setAttribute('aria-hidden', 'true'); badge.append(icon, label);
       const detail = el('div', 'fgnew-state-detail', `已买 0/${c.need} 张`); state.append(badge, detail);
       const money = el('td', 'fgnew-buy-money'), value = el('strong', 'fgnew-row-range'), priceNote = el('span', 'fgnew-price-note', '预估区间');
+      let input;
+      if (needsCap(c)) {
+        const label = el('label', 'fgnew-cap-label', '单张最高买价');
+        input = el('input', 'fgnew-cap-input');
+        input.type = 'text'; input.inputMode = 'numeric'; input.autocomplete = 'off';
+        input.placeholder = '输入金币';
+        input.setAttribute('aria-label', purchaseName(c) + ' 单张最高买价');
+        input.addEventListener('input', paintSettings);
+        label.append(input); money.append(label);
+        who.append(el('span', 'fgnew-unquoted', '暂无参考价'));
+      }
       money.append(value, priceNote); tr.append(rating, who, state, money); tbody.append(tr);
-      rows.set(c.resourceId, { tr, icon, label, detail, value, priceNote });
+      rows.set(c.resourceId, { tr, icon, label, detail, value, priceNote, input });
       boughtCounts.set(c.resourceId, 0); payments.set(c.resourceId, []);
     }
     const right = el('aside', 'fgnew-buy-settings');
-    const rangeTitle = el('div', 'fgnew-range-title'); rangeTitle.append(el('span', '', '价格范围'), el('strong', 'fgnew-range-text'));
+    const rangeTitle = el('div', 'fgnew-range-title'); rangeTitle.append(el('span', '', manual.length ? '有参考价的卡' : '价格范围'), el('strong', 'fgnew-range-text'));
     const range = priceRange(prefs, paintSettings);
+    rangeTitle.hidden = range.element.hidden = manual.length === targets.length;
+    if (manual.length) right.append(el('p', 'fgnew-cap-info', '请为每种缺价卡填写单张最高买价。循环搜索时也不会超过这个价格。'));
     const attempts = el('div', 'fgnew-attempts'); attempts.append(el('div', '', '每名球员尝试次数'));
     const attemptButtons = el('div', 'fgnew-attempt-buttons'); attempts.append(attemptButtons);
     for (let n = 1; n <= 5; n++) {
@@ -3006,7 +3249,7 @@ function createFodderLatestCards(w, channel) {
       b.dataset.tries = String(n); attemptButtons.append(b);
     }
     const note = el('p', 'fgnew-muted', multi
-      ? '按目标数量购买，同一版本每轮最多买1张，未买够则每5分钟重试。默认留在未分配区。'
+      ? '同一版本每轮最多买 1 张。多张任务会按上方间隔自动补齐，无需勾选循环。默认留在未分配区。'
       : '每个所选版本本次只买1张。默认留在未分配区。');
     const listingOption = el('div', 'fgnew-list-option');
     if (w.__fodderPurchaseListing) w.__fodderPurchaseListing.mount(listingOption);
@@ -3025,6 +3268,7 @@ function createFodderLatestCards(w, channel) {
     const totalValues = new Map();
     for (const [key, text] of [['players','球员'],['low','最低总计（预估）'],['high','最高总计（预估）']]) {
       const line = el('div', 'fgnew-total-line'); const value = el('strong');
+      if (manual.length && key === 'low') line.hidden = true;
       line.append(el('span', '', text), value); totals.append(line); totalValues.set(key, value);
     }
     const runInfo = el('div', 'fgnew-run-info'); runInfo.setAttribute('role', 'status'); runInfo.setAttribute('aria-live', 'polite');
@@ -3033,23 +3277,44 @@ function createFodderLatestCards(w, channel) {
     const close = button('关闭', closeDialog), start = button('开始购买', startBuying, 'primary');
     const stopSingle = button('停止购买', () => stopTask('已手动停止购买'), 'fgnew-single-stop'); stopSingle.hidden = true;
     foot.append(close, stopSingle, start); modal.append(head, body, foot); ownDialog.append(modal); d.body.append(ownDialog);
-    function estimate(c) { return { low: Math.floor(c.price * prefs.minPct / 100), high: Math.floor(c.price * prefs.maxPct / 100) }; }
+    function readCap(c) {
+      const raw = rows.get(c.resourceId).input.value.trim();
+      const n = Number(raw);
+      return /^[0-9]+$/.test(raw) && Number.isSafeInteger(n) && n >= c.limits.min && n <= c.limits.max ? n : null;
+    }
+    function estimate(c) {
+      if (needsCap(c)) return {low:0, high:c.cap ?? readCap(c)};
+      return { low: Math.floor(c.price * prefs.minPct / 100), high: Math.floor(c.price * prefs.maxPct / 100) };
+    }
     function paintSettings() {
       setText(rangeTitle.querySelector('strong'), `${prefs.minPct}% – ${prefs.maxPct}%`);
       for (const b of attemptButtons.children) {
         b.classList.toggle('active', Number(b.dataset.tries) === prefs.tries);
         b.setAttribute('aria-pressed', String(Number(b.dataset.tries) === prefs.tries));
       }
-      let lower = 0, upper = 0;
+      let lower = 0, upper = 0, missing = 0;
       for (const c of targets) {
-        const p = estimate(c); lower += p.low * c.need; upper += p.high * c.need;
-        if (!purchaseTask) setText(rows.get(c.resourceId).value, `${format(p.low)} – ${format(p.high)}`);
+        const p = estimate(c), row = rows.get(c.resourceId);
+        if (row.input) {
+          const invalid = !p.high && !!row.input.value;
+          row.input.setAttribute('aria-invalid', String(invalid));
+          setText(row.priceNote, p.high ? `${c.need} 张最多 ${format(p.high * c.need)}` :
+            !invalid && c.limits.max === 15000000 ? `至少 ${format(c.limits.min)} 金币` :
+            `${invalid ? '请填整数 ' : ''}${format(c.limits.min)} – ${format(c.limits.max)}`);
+          if (!p.high) { missing++; continue; }
+        } else if (!purchaseTask) setText(row.value, `${format(p.low)} – ${format(p.high)}`);
+        lower += p.low * c.need; upper += p.high * c.need;
       }
       setText(totalValues.get('players'), `${totalCopies} 张（${targets.length} 种）`);
-      setText(totalValues.get('low'), format(lower)); setText(totalValues.get('high'), format(upper));
+      setText(totalValues.get('low'), format(lower)); setText(totalValues.get('high'), missing ? `${missing} 种待设限价` : format(upper));
+      if (!starting && !purchaseTask) start.disabled = missing > 0;
     }
     function lockSettings(value) {
       range.disable(value);
+      modal.dataset.fgLocked = String(value);
+      const interval = modal.querySelector('#fg5m-interval');
+      if (interval) interval.disabled = value || !(multi || modal.querySelector('#fg5m-buy-checkbox')?.checked);
+      for (const c of manual) rows.get(c.resourceId).input.disabled = value;
       const listingCheck = listingOption.querySelector('input');
       if (listingCheck) listingCheck.disabled = value;
       for (const b of attemptButtons.children) b.disabled = value;
@@ -3082,7 +3347,8 @@ function createFodderLatestCards(w, channel) {
     let purchasedThisRound = new Set();
     function paintRun() {
       if (dialog !== ownDialog || !ownDialog.isConnected || !purchaseTask) return;
-      const task = purchaseTask, waiting = task.running && nextAt > Date.now();
+      const due = nextAt || uiRun?.__fgNextAt || 0, currentRound = multi ? round : uiRun?.__fgRound || round;
+      const task = purchaseTask, waiting = task.running && due > Date.now();
       let bought = 0;
       for (const c of targets) {
         const id = c.resourceId, r = rows.get(id), got = boughtCounts.get(id) || 0;
@@ -3091,7 +3357,8 @@ function createFodderLatestCards(w, channel) {
         const activeCard = !done && task.running && !waiting && Number(uiRun?.buying?.id) === id;
         const result = uiRun?.results?.get(roundIndex.get(id));
         let state = 'pending', symbol = '·', label = got ? `已买 ${got}/${c.need}` : '待购买', detail = `已买 ${got}/${c.need} 张`;
-        let value = `${format(p.low)} – ${format(p.high)}`, priceNote = '预估区间';
+        let value = needsCap(c) ? '≤ ' + format(p.high) : `${format(p.low)} – ${format(p.high)}`;
+        let priceNote = needsCap(c) ? '单张最高买价' : '预估区间';
         if (done) { state = 'bought'; symbol = '✓'; label = `已买 ${got}/${c.need}`; detail = '已达到目标数量'; }
         else if (activeCard) {
           state = 'buying'; symbol = '↻'; label = `已买 ${got}/${c.need}`;
@@ -3107,7 +3374,7 @@ function createFodderLatestCards(w, channel) {
           const miss = uiRun?.missed?.get(id);
           const cap = Number(lastOutcome.get(id)?.cap ?? miss?.cap ?? miss);
           if (cap > 0 && Number.isFinite(cap)) { value = '≤ ' + format(cap); priceNote = '本轮查询上限'; }
-        } else if (waiting) { label = `已买 ${got}/${c.need}`; detail = '等待5分钟后继续购买'; }
+        } else if (waiting) { label = `已买 ${got}/${c.need}`; detail = '等待下一轮购买'; }
         else if (!task.running || task.stopping) { state = 'stopped'; symbol = '—'; label = `已买 ${got}/${c.need}`; detail = '任务已停止'; }
         if (payments.get(id)?.length) {
           const latestPrice = payments.get(id).filter(n => n !== null).at(-1);
@@ -3121,12 +3388,12 @@ function createFodderLatestCards(w, channel) {
       setText(progressCount, `${bought} / ${totalCopies}`);
       setText(boughtN, `✓ 已买到 ${bought} 张`); setText(leftN, `待购买 ${remaining} 张`);
       setText(spentLine.querySelector('strong'), format(pastSpent + (Number(uiRun?.spent) || 0)) + ' 金币');
-      const phase = task.stopping ? '正在停止' : waiting ? `第${round}轮结束 · 等待重试` : task.running ? `第${round}轮购买中`
+      const phase = task.stopping ? '正在停止' : waiting ? `第${currentRound}轮结束 · 等待重试` : task.running ? `第${currentRound}轮购买中`
         : remaining ? '购买已停止' : '全部买齐';
       setText(phaseText, phase);
       if (task.running) { setText(start, task.stopping ? '正在停止' : waiting ? '等待下一轮' : '购买中'); start.disabled = true; }
       const buying = task.running && uiRun?.buying;
-      const countdown = Math.max(0, Math.ceil((nextAt - Date.now()) / 1000));
+      const countdown = Math.max(0, Math.ceil((due - Date.now()) / 1000));
       setText(focusName, buying ? `正在购买：${buying.name || ''}` : waiting ? `仍需 ${remaining} 张，下一轮 ${Math.floor(countdown / 60)}:${String(countdown % 60).padStart(2, '0')}。` : '');
       focusName.hidden = !focusName.textContent;
       const id = Number(buying?.id);
@@ -3144,8 +3411,8 @@ function createFodderLatestCards(w, channel) {
         setText(runInfo, `${reason}：已买 ${bought}/${totalCopies} 张，尚需 ${remaining} 张。${notice || ''}`);
       } else setText(runInfo, notice);
     }
-    function waitFiveMinutes(task) {
-      nextAt = Date.now() + RETRY_INTERVAL; uiRun = null; paintRun();
+    function waitForNextRound(task) {
+      nextAt = Date.now() + task.delay; uiRun = null; paintRun();
       return new Promise(resolve => {
         waitResolve = resolve;
         const later = () => {
@@ -3154,12 +3421,16 @@ function createFodderLatestCards(w, channel) {
           if (left > 0) { waitTimer = w.setTimeout(later, left); return; }
           waitTimer = null; waitResolve = null; resolve();
         };
-        waitTimer = w.setTimeout(later, RETRY_INTERVAL);
+        waitTimer = w.setTimeout(later, task.delay);
       }).finally(() => { nextAt = 0; paintRun(); });
     }
     async function startBuying() {
       if (starting || purchaseTask?.running || dialog !== ownDialog) return;
       if (nativeBusy()) { setText(runInfo, '其他购买任务仍在运行，请先结束它。'); return; }
+      const caps = Object.fromEntries(manual.map(c => [c.resourceId, readCap(c)]));
+      if (manual.some(c => !caps[c.resourceId])) { paintSettings(); return; }
+      const delay = w.__fodderGalleryRetry5m.retryDelay(modal);
+      if (multi && !delay) { modal.querySelector('#fg5m-interval')?.focus(); return; }
       starting = true; start.disabled = true; lockSettings(true); notice = '';
       try {
         assertYear();
@@ -3173,8 +3444,12 @@ function createFodderLatestCards(w, channel) {
         if (autoList && !autoList.active()) throw new Error('挂牌任务的账号或窗口已改变，请重新选卡');
         if (targets.some(c => c.scope && c.scope !== safe(accountScope))) throw new Error('账号或平台已改变，请重新选卡');
         if (targets.some(c => Date.now() - c.priceAt > PRICE_TTL)) throw new Error('参考价格已过期，请关闭窗口、刷新价格并重新确认');
-        const frozenPrefs = Object.freeze(Object.assign({}, prefs));
-        const task = purchaseTask = { running:true, stopping:false, stopped:null, stop:() => stopTask() };
+        const frozenPrefs = Object.freeze(manual.length ? {...prefs, __fgCaps:Object.freeze(caps)} : {...prefs});
+        for (const c of manual) {
+          c.cap = caps[c.resourceId];
+          rows.get(c.resourceId).input.parentElement.hidden = true;
+        }
+        const task = purchaseTask = { running:true, stopping:false, stopped:null, delay, stop:() => stopTask() };
         currentRun = task;
         ownTimer = statusTimer = w.setInterval(paintRun, 1000);
         while (!task.stopping && dialog === ownDialog) {
@@ -3185,8 +3460,11 @@ function createFodderLatestCards(w, channel) {
           roundIndex = new Map(stillNeeded.map((c, i) => [c.resourceId, i]));
           for (const c of stillNeeded) lastOutcome.delete(c.resourceId);
           // Every round has unique card IDs; native runner handles the real EA buy transaction.
-          const native = w.__fodderLatestBridge.run(stillNeeded.map(c => ({ resourceId: c.resourceId, price: c.price, name: purchaseName(c) })), {
+          // The native runner filters out price=0. Supply the validated ceiling
+          // only here, keeping it separate from reference prices in the picker.
+          const native = w.__fodderLatestBridge.run(stillNeeded.map(c => ({ resourceId: c.resourceId, price: c.cap ?? c.price, name: purchaseName(c) })), {
             leaveUnassigned:true, keepDuplicates:true, __fgLatestBuy:true, __fgLatestPrefs:frozenPrefs, __fgListing:autoList,
+            __fgScopeActive:() => targets.every(c => c.scope && c.scope === safe(accountScope)),
             onBought:(target, _item, paid) => recordBought(target.resourceId, paid),
             onChange:() => paintRun()
           });
@@ -3220,7 +3498,7 @@ function createFodderLatestCards(w, channel) {
           if (boughtTotal() + skipped >= totalCopies) break;
           if (!multi) break; // All quantity=1: preserve the original single-pass behaviour.
           if (task.stopping || dialog !== ownDialog) break;
-          await waitFiveMinutes(task);
+          await waitForNextRound(task);
         }
       } catch (error) {
         notice = error.message || '购买未能启动';
@@ -3241,7 +3519,7 @@ function createFodderLatestCards(w, channel) {
           if (purchaseTask) {
             start.textContent = '返回选卡'; start.removeEventListener('click', startBuying);
             start.addEventListener('click', closeDialog, { once:true }); start.disabled = false;
-          } else { start.disabled = false; lockSettings(false); setText(runInfo, notice); }
+          } else { lockSettings(false); paintSettings(); setText(runInfo, notice); }
         }
       }
     }
@@ -3425,6 +3703,13 @@ function createFodderLatestCards(w, channel) {
 button.fgnew-entry{position:relative;inset:auto;display:inline-flex;align-items:center;justify-content:center;align-self:stretch;flex:0 0 auto;vertical-align:middle;box-sizing:border-box;margin:0 0 0 8px;padding:8px 4px;min-height:0;height:auto;width:auto;font-family:inherit;font-size:14px;font-weight:600;line-height:1.4;background:transparent;color:inherit;opacity:.7;border:0;border-bottom:2px solid transparent;border-radius:0;box-shadow:none;white-space:nowrap;cursor:pointer;text-transform:none}
 button.fgnew-entry:hover,button.fgnew-entry:focus-visible,button.fgnew-entry.fgnew-entry-open{color:#e9edf4;opacity:1;border-bottom-color:#16c79a;background:transparent}
 .fgnew-gallery-label{display:flex;align-items:center;gap:8px;min-width:0;flex:1;font-size:12px;white-space:nowrap}.fgnew-gallery-label select{min-width:0;flex:1;width:100%;padding:8px;color:#e9edf4;background:#172536;border:1px solid #435165;border-radius:6px}
+.fgnew-player-search{display:flex;align-items:center;gap:6px;flex:1;min-width:0}.fgnew-player-search input[type=search]{flex:1;min-width:0;width:100%;height:38px;padding:6px 10px;border:1px solid #526475;border-radius:6px;background:#172536;color:#e9edf4;font:inherit}
+.fgnew-player-name::placeholder{color:#a5b2c3}.fgnew-player-search .fgnew-btn{flex:none;color:#6df0c9;background:#13483f7a;border-color:#269d82}
+.fgnew-player-choice.fgnew-btn{flex-direction:column;align-items:flex-start;text-align:left;gap:4px;padding:14px;overflow-wrap:anywhere}.fgnew-player-choice span{color:#a5b2c3;font-size:12px}
+@media(max-width:850px){.fgnew-gallery-filters{flex-wrap:wrap}.fgnew-player-search{flex-basis:100%}}
+@media(max-width:520px){.fgnew-gallery-label{flex-direction:column;align-items:stretch;gap:3px}.fgnew-gallery-label select{flex:none}
+.fgnew-gallery-shell .fgnew-header{gap:6px}.fgnew-gallery-shell .fgnew-header .fgnew-btn{white-space:nowrap;padding:6px 8px;font-size:12px}
+.fgnew-gallery-shell .fgnew-tools .fgnew-btn{padding:4px 6px;font-size:11px}.fgnew-gallery-shell .fgnew-intro{padding-bottom:2px}}
 .fgnew-variants{display:flex;gap:8px;padding:5px 22px;flex:none;flex-wrap:wrap}.fgnew-variant-filter.fgnew-btn{font-size:12px;padding:4px 12px;min-height:28px;border-radius:18px}.fgnew-variant-label{font-size:10px;line-height:16px;color:#a2b2c4;border:1px solid #435165;border-radius:4px;padding:1px 8px}.fgnew-variant-label.holo{color:#ccbbff;border-color:#8879bd;background:#6b52a322}.fgnew-message{white-space:pre-line}.fgnew-empty{grid-column:1/-1;color:#9eafc0;font-size:13px;padding:24px;text-align:center}
 .fgnew-entry[hidden]{display:none!important}
 .fgnew-overlay{position:fixed;inset:0;z-index:100000;display:flex;align-items:center;justify-content:center;background:rgba(2,8,15,.75);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;color:#e9edf4}
@@ -3457,6 +3742,12 @@ button.fgnew-entry:hover,button.fgnew-entry:focus-visible,button.fgnew-entry.fgn
 .fgnew-buy-table th:nth-child(1){width:80px}.fgnew-buy-table th:nth-child(2){width:31%}.fgnew-buy-table th:nth-child(3){width:26%}.fgnew-buy-table th:last-child{text-align:right}
 .fgnew-buy-table td{padding:11px 6px;border-top:1px solid #ffffff16;text-align:left;white-space:normal;line-height:1.5;vertical-align:middle;overflow-wrap:anywhere;background:transparent}
 .fgnew-buy-table td.fgnew-buy-money{text-align:right;font-variant-numeric:tabular-nums}
+.fgnew-unquoted,.fgnew-cap-label{color:#efc17b}.fgnew-buy-who .fgnew-unquoted{display:block;font-size:11px}
+.fgnew-cap-info{margin:0;padding:10px 12px;border:1px solid #efc17b42;background:#efc17b0a;border-radius:8px;color:#f1d6ae;font-size:12px;line-height:1.6}
+.fgnew-cap-label{display:inline-flex;flex-direction:column;align-items:stretch;gap:5px;max-width:100%;font-size:12px}
+.fgnew-buy-money .fgnew-cap-input{width:122px;max-width:100%;min-width:0;height:36px;padding:0 8px;color:#f5f7fc;background:#111924;border:1px solid #697c93;border-radius:6px;text-align:right;font-size:14px;font-weight:600}
+.fgnew-cap-input:focus{outline:2px solid #43cca5;outline-offset:1px}.fgnew-cap-input[aria-invalid=true]{border-color:#ed9088}
+.fgnew-cap-label:has([aria-invalid=true])~.fgnew-price-note{color:#ed9088}
 .fgnew-rating-box{display:flex;align-items:center;gap:8px}.fgnew-rating-box>strong{font-size:15px}
 .fgnew-mini-face{width:32px;height:46px;position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden;flex:none;pointer-events:none}
 .fgnew-mini-face .fgnew-native-card{transform:scale(.17);transform-origin:center center;flex:none}
@@ -3499,6 +3790,11 @@ button.fgnew-entry:hover,button.fgnew-entry:focus-visible,button.fgnew-entry.fgn
 .fgnew-run-info{font-size:12px;color:#c8d6e5;line-height:1.6;overflow-wrap:anywhere}.fgnew-run-info:empty{display:none}
 @media(max-width:700px){.fgnew-shell{width:98vw;height:96vh;border-radius:12px;max-height:96vh}.fgnew-batches{padding:8px;gap:6px}.fgnew-batch{padding:8px}.fgnew-batch strong{font-size:11px}.fgnew-intro,.fgnew-header,.fgnew-footer{padding:12px}.fgnew-tools{padding:6px 10px;gap:5px}.fgnew-message{margin:6px 10px}.fgnew-grid{padding:10px;gap:8px;grid-template-columns:repeat(2,minmax(0,1fr))}.fgnew-card.fgnew-btn{min-height:270px}.fgnew-card-face{height:180px;width:150px}.fgnew-native-card{transform:scale(.67)}.fgnew-buy-body{padding:12px;gap:12px;grid-template-columns:1fr;overflow:auto}.fgnew-buy-table{max-height:37vh;min-height:180px;flex:none}.fgnew-buy-settings{border-left:0;padding-left:0;min-height:340px;overflow:visible}.fgnew-intro p{max-width:70vw}.fgnew-footer .fgnew-btn.primary{min-width:120px}.fgnew-count{font-size:11px}}
 @media(max-width:700px){.fgnew-buy-body{grid-template-columns:minmax(0,1fr);padding:12px}.fgnew-buy-table table{min-width:390px}.fgnew-buy-table th:nth-child(1){width:65px}.fgnew-buy-table th:nth-child(2){width:29%}.fgnew-rating-box{gap:3px}.fgnew-mini-face{width:26px}.fgnew-buy-settings{border-left:0;padding-left:0}.fgnew-mini-face .fgnew-native-card{transform:scale(.15)}.fgnew-buy-table .fgnew-buy-name{font-size:12px}.fgnew-buy-table .fgnew-row-range{font-size:12px}}
+@media(max-width:440px){
+.fgnew-with-caps table{min-width:0}.fgnew-with-caps td,.fgnew-with-caps th{padding-inline:3px}
+.fgnew-with-caps th:nth-child(1){width:36px}.fgnew-with-caps th:nth-child(2){width:30%}.fgnew-with-caps th:nth-child(3){width:24%}
+.fgnew-with-caps .fgnew-mini-face,.fgnew-with-caps .fgnew-state-icon{display:none}
+.fgnew-with-caps .fgnew-cap-input{font-size:16px;padding-inline:4px}}
 
 `;
     d.head.append(style);
