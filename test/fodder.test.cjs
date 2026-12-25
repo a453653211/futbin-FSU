@@ -4,13 +4,60 @@ const vm = require('node:vm');
 const acorn = require('acorn');
 const { functions, read } = require('./helpers.cjs');
 const source = read(require('../release.json').fodder.file);
-const names = ['installFodderPublicBridge', 'patchFodderBuyRun', 'patchFodderLatestBridge', 'patchFodderGalleryBridge', 'patchFodderScoreCandidates', 'useFodderMatchCheck', 'galleryPriceRange', 'parsePlayer', 'mergeRosters', 'checkVariantIds'];
+const names = ['installFodderPublicBridge', 'patchFodderBuyRun', 'patchFodderLatestBridge', 'patchFodderGalleryBridge', 'patchFodderScoreCandidates', 'useFodderMatchCheck', 'galleryPriceRange', 'parsePlayer', 'mergeRosters', 'checkVariantIds', 'createFodderTokenReturn'];
 const code = Object.values(functions(source, ['fodderBindings',...names])).join('\n');
 function setup(window = {}) {
     const ctx = { window, URL, Set, Map, Date, console, GM_xmlhttpRequest: () => { throw new Error('No live requests permitted'); },
         num: v => v !== null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null };
     vm.createContext(ctx); vm.runInContext(code, ctx); return ctx;
 }
+function tokenStore() {
+    const tab = 'fodder-token-store', owner = {id:8,sku:'pc27'}, article = {id:12};
+    const w = {queueMicrotask, services:{User:{getUser:()=>({getSelectedPersona:()=>owner})}}};
+    const grid = {isConnected:true,clientHeight:400,scrollTop:615}, bar = {scrollLeft:120};
+    const nav = {items:[{id:tab}],getRootElement:()=>bar};
+    const view = {_navigation:nav,storePacks:[],getStoreCategory:()=>tab};
+    const groups = new WeakMap([[view,{selected:'blue',container:grid}]]);
+    const rewards = new WeakMap([[article,{currency:'blue'}]]);
+    const api = setup().createFodderTokenReturn(w,tab,groups,rewards);
+    const controller = {startingCategory:'mypacks',getView:()=>view,viewmodel:{},setCategory:api.wrap(function(id) {
+        if (id === tab) groups.get(view).selected = api.initial.get(view) ?? 'amber';
+        return id;
+    })};
+    api.remember(controller,view,article);
+    controller.viewmodel = {getPacks:()=>[article]};
+    grid.scrollTop = bar.scrollLeft = 0;
+    return {controller,view,owner,groups,nav,grid,bar,tab};
+}
+
+test('token return uses the same controller once, even if EA selects the default before the token tab is registered', () => {
+    const {controller,view,groups,nav,grid,bar,tab} = tokenStore();
+    assert.equal(({...controller}).setCategory('mypacks'), 'mypacks');
+    nav.items = [];
+    assert.equal(controller.setCategory('mypacks'), 'mypacks');
+    nav.items.push({id:tab});
+    assert.equal(controller.setCategory('mypacks'), tab);
+    assert.deepEqual([groups.get(view).selected, grid.scrollTop, bar.scrollLeft], ['blue',615,120]);
+    assert.equal(controller.setCategory(controller.startingCategory), 'mypacks');
+});
+
+test('token return expires on an unrelated selection, missing offers, ambiguous tabs or account/platform changes', async () => {
+    for (const change of [
+        s => { s.owner.id++; }, s => { s.owner.sku = 'ps27'; },
+        s => { s.nav.items.push({id:s.tab}); }, s => { s.controller.viewmodel.getPacks = () => []; },
+        s => { s.nav.items = []; }, s => { s.controller.viewmodel = null; }
+    ]) {
+        const s = tokenStore();
+        change(s);
+        assert.equal(s.controller.setCategory('mypacks'), 'mypacks');
+        assert.equal(s.grid.scrollTop, 0);
+    }
+    const {controller} = tokenStore();
+    assert.equal(controller.setCategory('promo'), 'promo');
+    await Promise.resolve();
+    assert.equal(controller.setCategory('mypacks'), 'mypacks');
+});
+
 test('matching checks only selected items on demand, discards old prices and allows explicit retries', () => {
     const { useFodderMatchCheck } = setup(), attempts = new Set(), requests = [];
     let mode = 'listed', running = false, ids = [1], stops = 0;

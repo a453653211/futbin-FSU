@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Fodder — SBC tools for FC 26
 // @namespace    https://fodder.gg
-// @version      0.11.1
-// @description  图鉴按球员姓名或球队选卡、循环购买、余额不足跳过、可选成交后挂牌，支持多类组合包连开和重复卡分配。非官方本地增强版。
+// @version      0.11.2
+// @description  图鉴按球员姓名或球队选卡、循环购买、余额不足跳过、可选成交后挂牌，支持多类组合包连开、重复卡分配和代币商店返回原位。非官方本地增强版。
 // @match        https://www.ea.com/*
 // @run-at       document-idle
 // @noframes
@@ -110,7 +110,7 @@ function createFodderModalRetry(w) {
   'use strict';
   const d = w.document;
   const DEFAULT_SECONDS = 300;
-  const VERSION = '0.11.1';
+  const VERSION = '0.11.2';
   let ready = false, failure = '', listingFailure = '', selectedModal = null, panel = null, enabled = false;
   let arm = null, active = null, ticker = null, observer = null, queued = false;
   let message = '加载循环功能…';
@@ -1307,6 +1307,101 @@ function patchFodderGalleryTab(source, parser) {
   return { source: output };
 }
 
+// EA rebuilds the category tabs and then selects startingCategory on return from
+// Unassigned. Redirect just that last selection, without changing the default.
+function createFodderTokenReturn(w, tab, groups, rewards) {
+  const pending = new WeakMap(), initial = new WeakMap();
+  function scope() {
+    const p = w.services?.User?.getUser?.()?.getSelectedPersona?.();
+    const id = p?.id ?? p?.personaId;
+    const market = p?.isPC ? 'pc' : p?.isXbox ? 'xb' : p?.isPlaystation ? 'ps' : p?.isSwitch ? 'ns' : '';
+    const sku = p?.sku ?? p?._sku ?? '';
+    return id && (market || sku) ? [id, sku, market].join(':') : null;
+  }
+  function tile(view, id) {
+    return view.storePacks.find(item => item.getArticleId?.() === id)?.getRootElement?.();
+  }
+  function remember(controller, view, reward) {
+    try {
+      const owner = scope(), group = groups.get(view), grid = group?.container;
+      const currency = rewards.get(reward)?.currency;
+      if (!owner || !currency || group?.selected !== currency || !grid?.isConnected ||
+          controller?.getView() !== view || view.getStoreCategory() !== tab) return;
+      const node = tile(view, reward.id);
+      pending.set(controller, {
+        owner, currency, id: reward.id, model: controller.viewmodel, top: grid.scrollTop,
+        offset: node && node.getBoundingClientRect().top - grid.getBoundingClientRect().top,
+        left: view._navigation.getRootElement().scrollLeft
+      });
+    } catch (error) { console.debug('[Fodder 代币商店]', error); }
+  }
+  function restore(view, state) {
+    const group = groups.get(view), grid = group?.container;
+    if (view.getStoreCategory() !== tab || group?.selected !== state.currency || !grid) return;
+    // EA can reselect the ID before Fodder has appended the new tab element.
+    view._navigation.updateFilterItemState?.();
+    view._navigation.getRootElement().scrollLeft = state.left;
+    const align = () => {
+      if (!grid.isConnected || groups.get(view) !== group || group.selected !== state.currency) return;
+      const node = tile(view, state.id);
+      grid.scrollTop = node?.getClientRects().length && Number.isFinite(state.offset)
+        ? grid.scrollTop + node.getBoundingClientRect().top - grid.getBoundingClientRect().top - state.offset
+        : state.top;
+    };
+    if (grid.clientHeight) align();
+    else w.requestAnimationFrame(align);
+  }
+  const wrap = original => function(category, ...args) {
+    const state = pending.get(this);
+    if (!state || this.packLoadObservable) return original.call(this, category, ...args);
+    let view;
+    try {
+      if (category === this.startingCategory && this.viewmodel !== state.model && scope() === state.owner) {
+        const current = this.getView();
+        if (current._navigation.items.filter(item => item.id === tab).length === 1 &&
+            this.viewmodel.getPacks(tab).some(p => rewards.get(p)?.currency === state.currency)) view = current;
+      }
+    } catch (error) { console.debug('[Fodder 代币商店]', error); }
+    if (!view) {
+      // During setup EA first selects the old ID before Fodder adds its tab.
+      // Allow the final selection in this same refresh, never a later visit.
+      w.queueMicrotask(() => { if (pending.get(this) === state) pending.delete(this); });
+      return original.call(this, category, ...args);
+    }
+    pending.delete(this);
+    initial.set(view, state.currency);
+    let result;
+    try { result = original.call(this, tab, ...args); }
+    finally { initial.delete(view); }
+    try { restore(view, state); } catch (error) { console.debug('[Fodder 代币商店]', error); }
+    return result;
+  };
+  return { remember, initial, wrap };
+}
+
+function patchFodderTokenReturn(source, parser) {
+  if (source.includes('__fgTokenReturn')) throw new Error('代币商店返回接口重复接入');
+  const {match, bind} = fodderBindings(source, '代币商店返回', ['e','t','n','o','r','a','s','i','l','d','c','p','g','h','b','v']);
+  const ids = match('var @type="EVENTTOKENBUNDLE",@tab="fodder-token-store",@articles=new WeakMap,@rewards=new WeakMap,@controllers=new WeakMap,');
+  const redeem = match('async function @redeem(e,t,n){let o=@controllers.get(t)?.viewmodel;if(@busy||!n.isConnected||!o||!@list(o).includes(e)||!@allowed(e))return!1;let r=@rewards.get(e);@busy=!0;try{let a=await @observe(e.purchase(r.currency),@limit),s=!a||a.status==="timeout";if(!s&&!a.success)return!1;r.spent=!0;try{if(window.repositories.Item.setDirty(@ea.ItemPile.PURCHASED),window.repositories.Store.setDirty(),@services().User.requestCurrencies(),!s&&n.isConnected)@controllers.get(t)?.gotoUnassigned()}');
+  const maps = match('var @groups=new WeakMap,@currencies=new WeakMap;function @group(e,t,n){');
+  const selected = match('@groups.set(e,s),i(s.selected)}');
+  const controller = match('l=@ea.UTStorePackViewController?.prototype,d=@ea.UTStoreView?.prototype;');
+  const register = match('@controllers.set(p,c),@hook(@tab,g,"onItemTapped",');
+  const draw = match('@hook(@tab,d,"setPacks",(c)=>function(p,...g){let h=@groups.get(this);h?.container.classList.remove("fodder-token-grid"),h?.bar.destroy(),@groups.delete(this);let b=c.call(this,p,...g);if(@rewards.has(p?.[0]))try{@group(this,n,h?.selected)}');
+  const anchors = [ids,redeem,maps,selected,controller,register,draw];
+  if (anchors.some((hit,i) => i && hit.index <= anchors[i-1].index)) throw new Error('代币商店返回接口顺序已改变');
+  const init = 'const __fgTokenReturn=(' + createFodderTokenReturn.toString() + bind(')(window,@tab,@groups,@rewards);');
+  const goto = bind('@controllers.get(t)?.gotoUnassigned()');
+  const output = source.replace(redeem[0], () => redeem[0].replace(goto, () =>
+    bind('(__fgTokenReturn.remember(@controllers.get(t),t,e),') + goto + ')'))
+    .replace(maps[0], () => maps[0].replace(';function', () => ';' + init + 'function'))
+    .replace(draw[0], () => bind('@hook(@tab,l,"setCategory",__fgTokenReturn.wrap),') +
+      draw[0].replace('this,n,h?.selected', 'this,n,__fgTokenReturn.initial.get(this)??h?.selected'));
+  parser.parse(output, {ecmaVersion:'latest'});
+  return output;
+}
+
 // The native Store groups owned articles by ID and tradability. Keep the original entities
 // from setPacks, never infer a purchase target from the translated title or quantity badge.
 function patchFodderPackStack(source, parser) {
@@ -2037,7 +2132,7 @@ function createFodderPackBatch(w) {
  */
 function createFodderLatestCards(w, channel) {
   'use strict';
-  const d = w.document, YEAR = 27, VERSION = '0.11.1';
+  const d = w.document, YEAR = 27, VERSION = '0.11.2';
   const MAX_PER_CARD = 20, MAX_TOTAL_COPIES = 100;
   const LIST_URL = `https://www.futbin.com/${YEAR}/squads`;
   const FODDER_SOURCE = `https://www.futbin.com/${YEAR}/squad-building-challenges/cheapest-item-score`;
@@ -10190,6 +10285,10 @@ return module.exports;
         selected = patchFodderPackStack(selected, fg5mParser);
         window.__fgPackBatch = createFodderPackBatch(window);
       } catch (error) { console.warn('[Fodder 同款开包]', error.message); }
+    }
+    if (selected.includes('"fodder-token-store"')) {
+      try { selected = patchFodderTokenReturn(selected, fg5mParser); }
+      catch (error) { console.warn('[Fodder 代币商店]', error.message); }
     }
     // Execute the selected core ONCE. Never re-evaluate it after a runtime error.
     (0, eval)(selected);

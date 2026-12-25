@@ -538,6 +538,11 @@ async function checkNativeScoreRanking(browser, core) {
 async function main() {
     const browser = await chromium.launch({ headless: true, ...(process.env.FC27_CHROMIUM_PATH ? { executablePath: process.env.FC27_CHROMIUM_PATH } : {}) });
     try {
+        if (process.argv.includes('--token-store')) {
+            if (!process.env.FC27_FODDER_CORE_PATH) throw new Error('Set FC27_FODDER_CORE_PATH to the hosted core for this regression');
+            const core = fs.readFileSync(process.env.FC27_FODDER_CORE_PATH, 'utf8');
+            return await require('./fodder-token-store-browser.cjs')(browser, fodder, core, bootScripts, eaURL);
+        }
         const listingOnly = process.argv.includes('--purchase-listing');
         if (listingOnly && !process.env.FC27_FODDER_CORE_PATH) throw new Error('Set FC27_FODDER_CORE_PATH to the hosted core for this regression');
         if (process.env.FC27_FODDER_CORE_PATH) {
